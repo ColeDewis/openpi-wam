@@ -162,12 +162,11 @@ class HilPolicy(PolicyTemplate):
     def _detect_intervention(self, state_dict: dict) -> bool:
         """Whether the policy torque scale indicates a human takeover."""
         scale = np.asarray(
-            state_dict.get("policy_torque_scale", np.zeros(self.dof)),
+            state_dict.get("policy_torque_scale", np.ones(self.dof)),
             np.float32,
         )
-        return bool(
-            np.max(np.abs(scale)) > INTERVENTION_POLICY_TORQUE_SCALE_THRESHOLD
-        )
+        # the larger the policy torque scale the more the base policy is acting on bot
+        return np.any(scale < INTERVENTION_POLICY_TORQUE_SCALE_THRESHOLD)
 
     def _intervention_action_norm(self, state_dict: dict) -> np.ndarray:
         """Residual the human is applying: leader joint positions minus the base."""
