@@ -3,6 +3,7 @@
 Example:
 uv run python -m wam.inference.main \
     --base_policy dmp \
+    --base_action_dim 8 \
     --res_policy hilserl \
     --res_checkpoint /home/serg/projects/openpi-wam/checkpoints/hil/test_rlpd \
     --res_data_dir /home/serg/projects/openpi-wam/interventions/test

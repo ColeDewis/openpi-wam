@@ -24,7 +24,7 @@ ACTION_GRIPPER_SCALE = 1.0
 
 # The controller reports a per-joint policy torque scale; a human takeover is
 # any scale above this threshold.
-INTERVENTION_POLICY_TORQUE_SCALE_THRESHOLD = 0.5
+INTERVENTION_POLICY_TORQUE_SCALE_THRESHOLD = 0.7
 
 HIL_POLICY_RELOAD_INTERVAL_S = 30.0
 

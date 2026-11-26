@@ -66,7 +66,7 @@ class LearnerConfig:
 
     # Defaults mirror the tested LIBERO trainer.
     batch_size: int = 256
-    cta_ratio: int = 5
+    cta_ratio: int = 2
     discount: float = 0.985
     soft_target_update_rate: float = 0.005
     reward_bias: float = 0.0
