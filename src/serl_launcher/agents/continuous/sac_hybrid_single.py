@@ -1,19 +1,30 @@
 from functools import partial
-from typing import Iterable, Optional, Tuple, FrozenSet
+from typing import FrozenSet, Iterable, Optional, Tuple
 
 import chex
 import flax
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
+import optax
 
 from serl_launcher.common import distributions as distrax
-from serl_launcher.common.common import JaxRLTrainState, ModuleDict, nonpytree_field
+from serl_launcher.common.common import JaxRLTrainState
+from serl_launcher.common.common import ModuleDict
+from serl_launcher.common.common import nonpytree_field
 from serl_launcher.common.encoding import EncodingWrapper
 from serl_launcher.common.optimizers import make_optimizer
-from serl_launcher.common.typing import Batch, Data, Params, PRNGKey
-from serl_launcher.networks.actor_critic_nets import Critic, Policy, GraspCritic, ensemblize
-from serl_launcher.networks.lagrange import GeqLagrangeMultiplier, LeqLagrangeMultiplier
+from serl_launcher.common.typing import Batch
+from serl_launcher.common.typing import Data
+from serl_launcher.common.typing import Params
+from serl_launcher.common.typing import PRNGKey
+from serl_launcher.networks.actor_critic_nets import Confidence
+from serl_launcher.networks.actor_critic_nets import Critic
+from serl_launcher.networks.actor_critic_nets import GraspCritic
+from serl_launcher.networks.actor_critic_nets import Policy
+from serl_launcher.networks.actor_critic_nets import ensemblize
+from serl_launcher.networks.lagrange import GeqLagrangeMultiplier
+from serl_launcher.networks.lagrange import LeqLagrangeMultiplier
 from serl_launcher.networks.mlp import MLP
 from serl_launcher.utils.train_utils import _unpack
 
@@ -202,6 +213,40 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
             rhs=self.config["target_entropy"],
             name="temperature",
         )
+
+    def forward_confidence(
+        self,
+        observations: Data,
+        *,
+        grad_params: Optional[Params] = None,
+        train: bool = True,
+    ) -> jnp.ndarray:
+        """Forward pass for the intervention-confidence logit."""
+        return self.state.apply_fn(
+            {"params": grad_params or self.state.params},
+            observations,
+            name="confidence",
+            train=train,
+        )
+
+    @jax.jit
+    def predict_res_confidence(self, observations: Data) -> jnp.ndarray:
+        """Probability in [0, 1] that a human would intervene at this state."""
+        logits = self.forward_confidence(observations, train=False)
+        return jax.nn.sigmoid(logits)
+
+    def confidence_loss_fn(self, batch, params: Params, rng: PRNGKey):
+        """Binary cross-entropy against the recorded intervention label."""
+        labels = batch["intervened"].astype(jnp.float32)
+        logits = self.forward_confidence(batch["observations"], grad_params=params)
+        confidence_loss = jnp.mean(
+            optax.sigmoid_binary_cross_entropy(logits, labels)
+        )
+        info = {
+            "confidence_loss": confidence_loss,
+            "confidence": jax.nn.sigmoid(logits).mean(),
+        }
+        return confidence_loss, info
 
     def _compute_next_actions(self, batch, rng):
         """shared computation between loss functions"""
@@ -532,6 +577,7 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
             "grasp_critic": partial(self.grasp_critic_loss_fn, batch),
             "actor": partial(self.policy_loss_fn, batch),
             "temperature": partial(self.temperature_loss_fn, batch),
+            "confidence": partial(self.confidence_loss_fn, batch),
         }
         if self.config["use_intervention_cost"]:
             loss_fns["cost_critic"] = partial(self.cost_critic_loss_fn, batch)
@@ -655,6 +701,7 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
         cost_critic_def: nn.Module,
         temperature_def: nn.Module,
         intervention_def: nn.Module,
+        confidence_def: nn.Module,
         # Optimizer
         actor_optimizer_kwargs={
             "learning_rate": 3e-4,
@@ -672,6 +719,9 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
             "learning_rate": 3e-4,
         },
         intervention_optimizer_kwargs={
+            "learning_rate": 3e-4,
+        },
+        confidence_optimizer_kwargs={
             "learning_rate": 3e-4,
         },
         # Algorithm config
@@ -697,6 +747,7 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
                 "cost_critic": cost_critic_def,
                 "temperature": temperature_def,
                 "intervention": intervention_def,
+                "confidence": confidence_def,
             }
             txs = {
                 "actor": make_optimizer(**actor_optimizer_kwargs),
@@ -705,6 +756,7 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
                 "cost_critic": make_optimizer(**cost_critic_optimizer_kwargs),
                 "temperature": make_optimizer(**temperature_optimizer_kwargs),
                 "intervention": make_optimizer(**intervention_optimizer_kwargs),
+                "confidence": make_optimizer(**confidence_optimizer_kwargs),
             }
         else:
             networks = {
@@ -712,12 +764,14 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
                 "critic": critic_def,
                 "grasp_critic": grasp_critic_def,
                 "temperature": temperature_def,
+                "confidence": confidence_def,
             }
             txs = {
                 "actor": make_optimizer(**actor_optimizer_kwargs),
                 "critic": make_optimizer(**critic_optimizer_kwargs),
                 "grasp_critic": make_optimizer(**grasp_critic_optimizer_kwargs),
                 "temperature": make_optimizer(**temperature_optimizer_kwargs),
+                "confidence": make_optimizer(**confidence_optimizer_kwargs),
             }
 
         model_def = ModuleDict(networks)
@@ -729,6 +783,7 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
             "critic": [observations, actions[..., :-1]],
             "grasp_critic": [observations],
             "temperature": [],
+            "confidence": [observations],
         }
         if use_intervention_cost:
             init_kwargs["cost_critic"] = [observations, actions]
@@ -788,6 +843,7 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
         policy_network_kwargs: dict = {
             "hidden_dims": [256, 256],
         },
+        confidence_network_kwargs: Optional[dict] = None,
         policy_kwargs: dict = {
             "tanh_squash_distribution": True,
             "std_parameterization": "uniform",
@@ -829,10 +885,8 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
                     for image_key in image_keys
                 }
             elif encoder_type == "resnet-pretrained":
-                from serl_launcher.vision.resnet_v1 import (
-                    PreTrainedResNetEncoder,
-                    resnetv1_configs,
-                )
+                from serl_launcher.vision.resnet_v1 import PreTrainedResNetEncoder
+                from serl_launcher.vision.resnet_v1 import resnetv1_configs
 
                 pretrained_encoder = resnetv1_configs["resnetv1-10-frozen"](
                     pre_pooling=True,
@@ -898,6 +952,16 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
             name="actor",
         )
 
+        # Share the actor's encoder and default to the same MLP layout so the
+        # confidence head sees the exact observation encoding used for actions.
+        if confidence_network_kwargs is None:
+            confidence_network_kwargs = dict(policy_network_kwargs)
+        confidence_def = Confidence(
+            encoder=encoders["actor"],
+            network=MLP(**confidence_network_kwargs),
+            name="confidence",
+        )
+
         temperature_def = GeqLagrangeMultiplier(
             init_value=temperature_init,
             constraint_shape=(),
@@ -924,6 +988,7 @@ class SACAgentHybridSingleArm(flax.struct.PyTreeNode):
             cost_critic_def=cost_critic_def,
             temperature_def=temperature_def,
             intervention_def=intervention_def,
+            confidence_def=confidence_def,
             target_intervention_rate=target_intervention_rate,
             use_intervention_cost=use_intervention_cost,
             critic_ensemble_size=critic_ensemble_size,

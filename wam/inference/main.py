@@ -23,11 +23,12 @@ from termcolor import cprint
 from wam.flir.multi_flir_manager import MultiFLIRManager
 from wam.inference.hdf5_recorder import HDF5Recorder
 from wam.inference.hil_policy import HilPolicy
+from wam.inference.inference_utils import precise_wait
+from wam.inference.inference_utils import preprocess_image
 from wam.inference.openpi_policy import OpenPIPolicy
 from wam.inference.policy import PolicyTemplate
 from wam.inference.recorder_receiver import RecorderReceiver
 from wam.inference.udp_handler import TeleopUDPHandler
-from wam.inference.inference_utils import precise_wait, preprocess_image
 
 MAX_STATE_IMAGE_DT_NS = 100_000_000  # 100 ms state/image alignment tolerance
 
@@ -363,6 +364,7 @@ def build_policy(
     base_horizon: int,
     use_gripper: bool,
     debug: bool,
+    use_res_confidence: bool = False,
 ) -> PolicyTemplate | None:
     if kind == "none":
         return None
@@ -386,7 +388,12 @@ def build_policy(
             action_horizon=action_horizon,
         )
 
-    policy = HilPolicy(checkpoint, data_dir, dof=dof)
+    policy = HilPolicy(
+        checkpoint,
+        data_dir,
+        dof=dof,
+        use_res_confidence=use_res_confidence,
+    )
     if policy.encoder_config.kind != kind:
         raise ValueError(
             f"policy {kind} but {checkpoint}/config.json was trained with "
@@ -474,6 +481,7 @@ if __name__ == "__main__":
         base_horizon=args.res_horizon,
         use_gripper=args.res_use_gripper,
         debug=args.debug,
+        use_res_confidence=True,
     )
 
     teleop = PiZeroTeleop(

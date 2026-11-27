@@ -39,6 +39,8 @@ def update_sets(agent: str, use_intervention_cost: bool) -> tuple[frozenset[str]
         critic_only.add("cost_critic")
 
     full_update = critic_only | {"actor", "temperature"}
+    if agent != "bc":
+        full_update.add("confidence")
     if use_intervention_cost:
         full_update.add("intervention")
     return frozenset(critic_only), frozenset(full_update)

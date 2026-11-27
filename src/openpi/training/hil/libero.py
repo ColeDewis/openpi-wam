@@ -1303,7 +1303,9 @@ class HilLiberoTrainer:
             # Demos recorded before the intervention-cost work may carry the
             # old ``active`` field; the buffer only accepts ``intervened``.
             for transition in demo.transitions:
-                transition.pop("active", None)
+                transition.setdefault(
+                    "intervened", bool(transition.pop("active", False))
+                )
                 transition.setdefault("grasp_penalty", 0.0)
             self._validate_demo_dims(demo.transitions, str(path))
 

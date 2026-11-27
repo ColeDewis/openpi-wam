@@ -14,7 +14,8 @@ from termcolor import cprint
 from openpi.training.hil.encoders import EncoderConfig
 from openpi.training.hil.encoders import make_encoder_agent
 from openpi.training.hil.transitions import TransitionRecorder
-from wam.inference.hil_encoder import discrete_gripper, make_encoder
+from wam.inference.hil_encoder import discrete_gripper
+from wam.inference.hil_encoder import make_encoder
 from wam.inference.policy import PolicyTemplate
 
 # RL actions are 7 delta joint positions + a discrete gripper. The agents work
@@ -39,6 +40,7 @@ class HilPolicy(PolicyTemplate):
         *,
         dof: int = 7,
         image_size: tuple[int, int] | None = None,
+        use_res_confidence: bool = False,
     ):
         self.checkpoint_dir = str(checkpoint_dir)
         config_path = Path(checkpoint_dir) / "config.json"
@@ -93,7 +95,14 @@ class HilPolicy(PolicyTemplate):
             + [ACTION_GRIPPER_SCALE] * int(self.use_gripper),
             np.float32,
         )
-        self.action_size = self.action_dim
+        self.use_res_confidence = bool(use_res_confidence)
+        if self.use_res_confidence and self.agent_kind == "bc":
+            raise ValueError(
+                "use_res_confidence is only available for sac / sac_hybrid_single"
+            )
+        # The residual stream carries one extra scalar: the intervention
+        # confidence the controller blends the base and residual torques with.
+        self.action_size = self.action_dim + int(self.use_res_confidence)
         self.needs_images = True
 
         self.transition_recorder = TransitionRecorder(data_dir, self.algorithm)
@@ -135,7 +144,14 @@ class HilPolicy(PolicyTemplate):
 
         self._last_obs_enc = observation
         self._last_action_norm = action
-        return (action * self.action_scale)[None, :]
+
+        action_chunk = (action * self.action_scale)[None, :]
+        if self.use_res_confidence:
+            confidence = np.asarray(
+                self.agent.predict_res_confidence(observation), np.float32
+            ).reshape(1, 1)
+            action_chunk = np.concatenate([action_chunk, confidence], axis=-1)
+        return action_chunk
 
     def post_infer(self, obs: dict) -> None:
         if self._intervened:

@@ -1,4 +1,5 @@
 from typing import Optional
+
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
@@ -6,6 +7,29 @@ import jax.numpy as jnp
 from serl_launcher.common import distributions as distrax
 from serl_launcher.common.common import default_init
 from serl_launcher.common.distributions import TanhMultivariateNormalDiag
+
+
+class Confidence(nn.Module):
+    """Intervention-confidence head.
+
+    Predicts whether the current state is one where a human would intervene.
+    Returns a logit so training can use a numerically stable binary
+    cross-entropy loss; apply ``jax.nn.sigmoid`` for the [0, 1] value.
+    """
+
+    encoder: Optional[nn.Module]
+    network: nn.Module
+
+    @nn.compact
+    def __call__(self, observations: jnp.ndarray, train: bool = False) -> jnp.ndarray:
+        if self.encoder is None:
+            obs_enc = observations
+        else:
+            obs_enc = self.encoder(observations, train=train)
+
+        outputs = self.network(obs_enc, train=train)
+        logit = nn.Dense(1, kernel_init=default_init())(outputs)
+        return jnp.squeeze(logit, -1)
 
 
 class ValueCritic(nn.Module):

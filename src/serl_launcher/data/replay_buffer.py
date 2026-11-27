@@ -4,7 +4,9 @@ from typing import Any, Iterator, Optional, Sequence, Tuple, Union
 import gymnasium as gym
 import jax
 import numpy as np
-from serl_launcher.data.dataset import Dataset, DatasetDict
+
+from serl_launcher.data.dataset import Dataset
+from serl_launcher.data.dataset import DatasetDict
 
 
 def _init_replay_dict(
@@ -43,6 +45,7 @@ class ReplayBuffer(Dataset):
         include_next_actions: Optional[bool] = False,
         include_label: Optional[bool] = False,
         include_grasp_penalty: Optional[bool] = False,
+        include_intervened: Optional[bool] = False,
     ):
         if next_observation_space is None:
             next_observation_space = observation_space
@@ -67,6 +70,10 @@ class ReplayBuffer(Dataset):
         
         if include_grasp_penalty:
             dataset_dict['grasp_penalty'] = np.empty((capacity,), dtype=np.float32)
+
+        if include_intervened:
+            # Label used by the intervention-confidence head and cost critic.
+            dataset_dict['intervened'] = np.empty((capacity,), dtype=bool)
 
         super().__init__(dataset_dict)
 

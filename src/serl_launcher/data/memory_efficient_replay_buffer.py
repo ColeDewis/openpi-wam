@@ -1,12 +1,14 @@
 import copy
 from typing import Iterable, Optional, Tuple
 
-import gymnasium as gym
-import numpy as np
-from serl_launcher.data.dataset import DatasetDict, _sample
-from serl_launcher.data.replay_buffer import ReplayBuffer
 from flax.core import frozen_dict
+import gymnasium as gym
 from gymnasium.spaces import Box
+import numpy as np
+
+from serl_launcher.data.dataset import DatasetDict
+from serl_launcher.data.dataset import _sample
+from serl_launcher.data.replay_buffer import ReplayBuffer
 
 
 class MemoryEfficientReplayBuffer(ReplayBuffer):
@@ -18,6 +20,7 @@ class MemoryEfficientReplayBuffer(ReplayBuffer):
         pixel_keys: Tuple[str, ...] = ("pixels",),
         include_next_actions: Optional[bool] = False,
         include_grasp_penalty: Optional[bool] = False,
+        include_intervened: Optional[bool] = False,
     ):
         self.pixel_keys = pixel_keys
 
@@ -52,6 +55,7 @@ class MemoryEfficientReplayBuffer(ReplayBuffer):
             next_observation_space=next_observation_space,
             include_next_actions=include_next_actions,
             include_grasp_penalty=include_grasp_penalty,
+            include_intervened=include_intervened,
         )
 
     def force_episode_start(self) -> None:

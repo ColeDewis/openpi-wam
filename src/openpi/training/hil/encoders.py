@@ -183,7 +183,12 @@ def make_encoder_buffer(cfg: EncoderConfig, capacity: int, action_dim: int = 8):
             capacity,
             image_keys=cfg.image_keys,
             include_grasp_penalty=True,
+            include_intervened=True,
         )
     return ReplayBufferDataStore(
-        space, act_space, capacity, include_grasp_penalty=True
+        space,
+        act_space,
+        capacity,
+        include_grasp_penalty=True,
+        include_intervened=True,
     )

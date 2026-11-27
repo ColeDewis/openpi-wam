@@ -2,9 +2,8 @@ from threading import Lock
 from typing import Iterable
 
 import gymnasium as gym
-from serl_launcher.data.memory_efficient_replay_buffer import (
-    MemoryEfficientReplayBuffer,
-)
+
+from serl_launcher.data.memory_efficient_replay_buffer import MemoryEfficientReplayBuffer
 from serl_launcher.data.replay_buffer import ReplayBuffer
 
 
@@ -22,6 +21,7 @@ class ReplayBufferDataStore(ReplayBuffer):
         action_space: gym.Space,
         capacity: int,
         include_grasp_penalty: bool = False,
+        include_intervened: bool = False,
     ):
         ReplayBuffer.__init__(
             self,
@@ -29,6 +29,7 @@ class ReplayBufferDataStore(ReplayBuffer):
             action_space,
             capacity,
             include_grasp_penalty=include_grasp_penalty,
+            include_intervened=include_intervened,
         )
         self._lock = Lock()
 
@@ -110,7 +111,9 @@ def populate_data_store(data_store, demos_path: Iterable[str]):
         with open(demo_path, "rb") as f:
             demo = pkl.load(f)
             for transition in demo:
-                transition.pop("active", None)
+                transition.setdefault(
+                    "intervened", bool(transition.pop("active", False))
+                )
                 data_store.insert(transition)
         print(f"Loaded {len(data_store)} transitions.")
     return data_store

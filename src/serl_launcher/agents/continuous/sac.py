@@ -1,18 +1,27 @@
 from functools import partial
-from typing import Iterable, Optional, Tuple, FrozenSet
+from typing import FrozenSet, Iterable, Optional, Tuple
 
 import chex
 import flax
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
+import optax
 
 from serl_launcher.common import distributions as distrax
-from serl_launcher.common.common import JaxRLTrainState, ModuleDict, nonpytree_field
+from serl_launcher.common.common import JaxRLTrainState
+from serl_launcher.common.common import ModuleDict
+from serl_launcher.common.common import nonpytree_field
 from serl_launcher.common.encoding import EncodingWrapper
 from serl_launcher.common.optimizers import make_optimizer
-from serl_launcher.common.typing import Batch, Data, Params, PRNGKey
-from serl_launcher.networks.actor_critic_nets import Critic, Policy, ensemblize
+from serl_launcher.common.typing import Batch
+from serl_launcher.common.typing import Data
+from serl_launcher.common.typing import Params
+from serl_launcher.common.typing import PRNGKey
+from serl_launcher.networks.actor_critic_nets import Confidence
+from serl_launcher.networks.actor_critic_nets import Critic
+from serl_launcher.networks.actor_critic_nets import Policy
+from serl_launcher.networks.actor_critic_nets import ensemblize
 from serl_launcher.networks.lagrange import GeqLagrangeMultiplier
 from serl_launcher.networks.mlp import MLP
 from serl_launcher.utils.train_utils import _unpack
@@ -115,6 +124,40 @@ class SACAgent(flax.struct.PyTreeNode):
         return self.state.apply_fn(
             {"params": grad_params or self.state.params}, name="temperature"
         )
+
+    def forward_confidence(
+        self,
+        observations: Data,
+        *,
+        grad_params: Optional[Params] = None,
+        train: bool = True,
+    ) -> jnp.ndarray:
+        """Forward pass for the intervention-confidence logit."""
+        return self.state.apply_fn(
+            {"params": grad_params or self.state.params},
+            observations,
+            name="confidence",
+            train=train,
+        )
+
+    @jax.jit
+    def predict_res_confidence(self, observations: Data) -> jnp.ndarray:
+        """Probability in [0, 1] that a human would intervene at this state."""
+        logits = self.forward_confidence(observations, train=False)
+        return jax.nn.sigmoid(logits)
+
+    def confidence_loss_fn(self, batch, params: Params, rng: PRNGKey):
+        """Binary cross-entropy against the recorded intervention label."""
+        labels = batch["intervened"].astype(jnp.float32)
+        logits = self.forward_confidence(batch["observations"], grad_params=params)
+        confidence_loss = jnp.mean(
+            optax.sigmoid_binary_cross_entropy(logits, labels)
+        )
+        info = {
+            "confidence_loss": confidence_loss,
+            "confidence": jax.nn.sigmoid(logits).mean(),
+        }
+        return confidence_loss, info
 
     def temperature_lagrange_penalty(
         self, entropy: jnp.ndarray, *, grad_params: Optional[Params] = None
@@ -254,6 +297,7 @@ class SACAgent(flax.struct.PyTreeNode):
             "critic": partial(self.critic_loss_fn, batch),
             "actor": partial(self.policy_loss_fn, batch),
             "temperature": partial(self.temperature_loss_fn, batch),
+            "confidence": partial(self.confidence_loss_fn, batch),
         }
 
     @partial(jax.jit, static_argnames=("pmap_axis", "networks_to_update"))
@@ -263,7 +307,7 @@ class SACAgent(flax.struct.PyTreeNode):
         *,
         pmap_axis: Optional[str] = None,
         networks_to_update: FrozenSet[str] = frozenset(
-            {"actor", "critic", "temperature"}
+            {"actor", "critic", "temperature", "confidence"}
         ),
         **kwargs
     ) -> Tuple["SACAgent", dict]:
@@ -354,6 +398,7 @@ class SACAgent(flax.struct.PyTreeNode):
         actor_def: nn.Module,
         critic_def: nn.Module,
         temperature_def: nn.Module,
+        confidence_def: nn.Module,
         # Optimizer
         actor_optimizer_kwargs={
             "learning_rate": 3e-4,
@@ -362,6 +407,9 @@ class SACAgent(flax.struct.PyTreeNode):
             "learning_rate": 3e-4,
         },
         temperature_optimizer_kwargs={
+            "learning_rate": 3e-4,
+        },
+        confidence_optimizer_kwargs={
             "learning_rate": 3e-4,
         },
         # Algorithm config
@@ -381,6 +429,7 @@ class SACAgent(flax.struct.PyTreeNode):
             "actor": actor_def,
             "critic": critic_def,
             "temperature": temperature_def,
+            "confidence": confidence_def,
         }
 
         model_def = ModuleDict(networks)
@@ -390,6 +439,7 @@ class SACAgent(flax.struct.PyTreeNode):
             "actor": make_optimizer(**actor_optimizer_kwargs),
             "critic": make_optimizer(**critic_optimizer_kwargs),
             "temperature": make_optimizer(**temperature_optimizer_kwargs),
+            "confidence": make_optimizer(**confidence_optimizer_kwargs),
         }
 
         rng, init_rng = jax.random.split(rng)
@@ -398,6 +448,7 @@ class SACAgent(flax.struct.PyTreeNode):
             actor=[observations],
             critic=[observations, actions],
             temperature=[],
+            confidence=[observations],
         )["params"]
 
         rng, create_rng = jax.random.split(rng)
@@ -445,6 +496,7 @@ class SACAgent(flax.struct.PyTreeNode):
         policy_network_kwargs: dict = {
             "hidden_dims": [256, 256],
         },
+        confidence_network_kwargs: Optional[dict] = None,
         policy_kwargs: dict = {
             "tanh_squash_distribution": True,
             "std_parameterization": "uniform",
@@ -483,10 +535,8 @@ class SACAgent(flax.struct.PyTreeNode):
                     for image_key in image_keys
                 }
             elif encoder_type == "resnet-pretrained":
-                from serl_launcher.vision.resnet_v1 import (
-                    PreTrainedResNetEncoder,
-                    resnetv1_configs,
-                )
+                from serl_launcher.vision.resnet_v1 import PreTrainedResNetEncoder
+                from serl_launcher.vision.resnet_v1 import resnetv1_configs
 
                 pretrained_encoder = resnetv1_configs["resnetv1-10-frozen"](
                     pre_pooling=True,
@@ -534,6 +584,16 @@ class SACAgent(flax.struct.PyTreeNode):
             name="actor",
         )
 
+        # Share the actor's encoder and default to the same MLP layout so the
+        # confidence head sees the exact observation encoding used for actions.
+        if confidence_network_kwargs is None:
+            confidence_network_kwargs = dict(policy_network_kwargs)
+        confidence_def = Confidence(
+            encoder=encoders["actor"],
+            network=MLP(**confidence_network_kwargs),
+            name="confidence",
+        )
+
         temperature_def = GeqLagrangeMultiplier(
             init_value=temperature_init,
             constraint_shape=(),
@@ -548,6 +608,7 @@ class SACAgent(flax.struct.PyTreeNode):
             actor_def=policy_def,
             critic_def=critic_def,
             temperature_def=temperature_def,
+            confidence_def=confidence_def,
             critic_ensemble_size=critic_ensemble_size,
             critic_subsample_size=critic_subsample_size,
             image_keys=image_keys,

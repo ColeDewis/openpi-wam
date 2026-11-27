@@ -138,7 +138,8 @@ def sync_transitions(
         seen.add(str(path))
         transitions = load_demo(path).transitions
         for transition in transitions:
-            transition.pop("active", None)
+            # Old pickles used ``active`` for the intervention label.
+            transition.setdefault("intervened", bool(transition.pop("active", False)))
         episodes.append(episode_stats(transitions))
         if data_store is not None:
             if force_episode_start and hasattr(data_store, "force_episode_start"):
