@@ -128,15 +128,20 @@ class SACAgent(flax.struct.PyTreeNode):
     def forward_confidence(
         self,
         observations: Data,
+        rng: Optional[PRNGKey] = None,
         *,
         grad_params: Optional[Params] = None,
         train: bool = True,
     ) -> jnp.ndarray:
         """Forward pass for the intervention-confidence logit."""
+        if train:
+            assert rng is not None, "Must specify rng when training"
+
         return self.state.apply_fn(
             {"params": grad_params or self.state.params},
             observations,
             name="confidence",
+            rngs={"dropout": rng} if train else {},
             train=train,
         )
 
@@ -149,7 +154,9 @@ class SACAgent(flax.struct.PyTreeNode):
     def confidence_loss_fn(self, batch, params: Params, rng: PRNGKey):
         """Binary cross-entropy against the recorded intervention label."""
         labels = batch["intervened"].astype(jnp.float32)
-        logits = self.forward_confidence(batch["observations"], grad_params=params)
+        logits = self.forward_confidence(
+            batch["observations"], rng=rng, grad_params=params
+        )
         confidence_loss = jnp.mean(
             optax.sigmoid_binary_cross_entropy(logits, labels)
         )
