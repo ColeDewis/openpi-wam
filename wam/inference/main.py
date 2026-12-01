@@ -445,11 +445,12 @@ if __name__ == "__main__":
     parser.add_argument("--res_follower_port", type=int, default=20001)
     parser.add_argument(
         "--res_confidence",
-        choices=["constant", "mlp", "entropy"],
+        choices=["constant", "linear", "mlp", "entropy"],
         default="constant",
         help=(
-            "Residual confidence stream: constant 0.5, the learned MLP head, "
-            "or policy entropy"
+            "Residual confidence stream: constant 0.5, linear ramp from 0 "
+            "with RES_CONFIDENCE_LINEAR_STEP per episode, the learned MLP "
+            "head, or policy entropy"
         ),
     )
 

@@ -29,6 +29,10 @@ INTERVENTION_POLICY_TORQUE_SCALE_THRESHOLD = 0.7
 
 HIL_POLICY_RELOAD_INTERVAL_S = 30.0
 
+# Linear residual confidence starts at 0 and rises by this amount after every
+# episode, so after 20 episodes the residual policy has full control.
+RES_CONFIDENCE_LINEAR_STEP = 0.05
+
 
 class HilPolicy(PolicyTemplate):
     """Residual policy that records transitions and detects interventions."""
@@ -95,10 +99,10 @@ class HilPolicy(PolicyTemplate):
             + [ACTION_GRIPPER_SCALE] * int(self.use_gripper),
             np.float32,
         )
-        if res_confidence not in (None, "constant", "mlp", "entropy"):
+        if res_confidence not in (None, "constant", "linear", "mlp", "entropy"):
             raise ValueError(
                 f"unknown res_confidence {res_confidence!r}; "
-                "expected 'constant', 'mlp', 'entropy' or None"
+                "expected 'constant', 'linear', 'mlp', 'entropy' or None"
             )
         if res_confidence in ("mlp", "entropy") and self.agent_kind == "bc":
             raise ValueError(
@@ -106,6 +110,7 @@ class HilPolicy(PolicyTemplate):
                 "sac / sac_hybrid_single"
             )
         self.res_confidence = res_confidence
+        self._linear_confidence = 0.0
         # A residual stream carries one extra scalar: the confidence the
         # controller blends the base and residual torques with.
         self.action_size = self.action_dim + int(self.res_confidence is not None)
@@ -157,6 +162,8 @@ class HilPolicy(PolicyTemplate):
 
         if self.res_confidence == "constant":
             confidence = 0.5
+        elif self.res_confidence == "linear":
+            confidence = self._linear_confidence
         elif self.res_confidence == "mlp":
             confidence = self.agent.predict_res_confidence(observation)
         else:  # entropy
@@ -190,6 +197,12 @@ class HilPolicy(PolicyTemplate):
     def finish(self, success: bool) -> None:
         intervened_steps, total_steps = self.transition_recorder.stats()
         self.transition_recorder.flush(success=success)
+
+        if self.res_confidence == "linear":
+            self._linear_confidence = min(
+                1.0, self._linear_confidence + RES_CONFIDENCE_LINEAR_STEP
+            )
+
         rate = intervened_steps / max(total_steps, 1)
         cprint(
             f"[RECORDER] intervention rate: {rate:.1%} "
