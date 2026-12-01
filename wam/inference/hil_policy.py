@@ -20,7 +20,7 @@ from wam.inference.policy import PolicyTemplate
 
 # RL actions are 7 delta joint positions + a discrete gripper. The agents work
 # in [-1, 1], so each channel is scaled before being stored and after sampling.
-ACTION_JP_SCALE = 0.05
+ACTION_JP_SCALE = 0.03
 ACTION_GRIPPER_SCALE = 1.0
 
 # The controller reports a per-joint policy torque scale; a human takeover is
@@ -173,6 +173,8 @@ class HilPolicy(PolicyTemplate):
                 np.float32,
             )
             confidence = self._entropy_to_confidence(entropy)
+            print("ENTROPY: ", entropy)
+        print("res_confidence: ", confidence)
 
         confidence = np.asarray(confidence, np.float32).reshape(1, 1)
         return np.concatenate([action_chunk, confidence], axis=-1)
