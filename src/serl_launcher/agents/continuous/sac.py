@@ -151,6 +151,15 @@ class SACAgent(flax.struct.PyTreeNode):
         logits = self.forward_confidence(observations, train=False)
         return jax.nn.sigmoid(logits)
 
+    @jax.jit
+    def predict_policy_entropy(
+        self, observations: Data, seed: PRNGKey
+    ) -> jnp.ndarray:
+        """Single-sample policy entropy, matching the training log (-log_prob)."""
+        dist = self.forward_policy(observations, rng=seed, train=False)
+        _, log_probs = dist.sample_and_log_prob(seed=seed)
+        return -log_probs
+
     def confidence_loss_fn(self, batch, params: Params, rng: PRNGKey):
         """Binary cross-entropy against the recorded intervention label."""
         labels = batch["intervened"].astype(jnp.float32)

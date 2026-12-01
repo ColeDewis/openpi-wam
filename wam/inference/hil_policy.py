@@ -40,7 +40,7 @@ class HilPolicy(PolicyTemplate):
         *,
         dof: int = 7,
         image_size: tuple[int, int] | None = None,
-        use_res_confidence: bool = False,
+        res_confidence: str | None = None,
     ):
         self.checkpoint_dir = str(checkpoint_dir)
         config_path = Path(checkpoint_dir) / "config.json"
@@ -95,14 +95,20 @@ class HilPolicy(PolicyTemplate):
             + [ACTION_GRIPPER_SCALE] * int(self.use_gripper),
             np.float32,
         )
-        self.use_res_confidence = bool(use_res_confidence)
-        if self.use_res_confidence and self.agent_kind == "bc":
+        if res_confidence not in (None, "constant", "mlp", "entropy"):
             raise ValueError(
-                "use_res_confidence is only available for sac / sac_hybrid_single"
+                f"unknown res_confidence {res_confidence!r}; "
+                "expected 'constant', 'mlp', 'entropy' or None"
             )
-        # The residual stream carries one extra scalar: the intervention
-        # confidence the controller blends the base and residual torques with.
-        self.action_size = self.action_dim + int(self.use_res_confidence)
+        if res_confidence in ("mlp", "entropy") and self.agent_kind == "bc":
+            raise ValueError(
+                f"res_confidence={res_confidence!r} is only available for "
+                "sac / sac_hybrid_single"
+            )
+        self.res_confidence = res_confidence
+        # A residual stream carries one extra scalar: the confidence the
+        # controller blends the base and residual torques with.
+        self.action_size = self.action_dim + int(self.res_confidence is not None)
         self.needs_images = True
 
         self.transition_recorder = TransitionRecorder(data_dir, self.algorithm)
@@ -146,12 +152,28 @@ class HilPolicy(PolicyTemplate):
         self._last_action_norm = action
 
         action_chunk = (action * self.action_scale)[None, :]
-        if self.use_res_confidence:
-            confidence = np.asarray(
-                self.agent.predict_res_confidence(observation), np.float32
-            ).reshape(1, 1)
-            action_chunk = np.concatenate([action_chunk, confidence], axis=-1)
-        return action_chunk
+        if self.res_confidence is None:
+            return action_chunk
+
+        if self.res_confidence == "constant":
+            confidence = 0.5
+        elif self.res_confidence == "mlp":
+            confidence = self.agent.predict_res_confidence(observation)
+        else:  # entropy
+            self._rng, entropy_key = jax.random.split(self._rng)
+            entropy = np.asarray(
+                self.agent.predict_policy_entropy(observation, entropy_key),
+                np.float32,
+            )
+            confidence = self._entropy_to_confidence(entropy)
+
+        confidence = np.asarray(confidence, np.float32).reshape(1, 1)
+        return np.concatenate([action_chunk, confidence], axis=-1)
+
+    @staticmethod
+    def _entropy_to_confidence(entropy: np.ndarray) -> np.ndarray:
+        """High entropy gives a low residual weight, low entropy a high one."""
+        return 1.0 / (1.0 + np.exp(np.clip(entropy, -60.0, 60.0)))
 
     def post_infer(self, obs: dict) -> None:
         if self._intervened:
