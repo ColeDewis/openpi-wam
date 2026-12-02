@@ -63,12 +63,12 @@ class LearnerConfig:
     use_intervention_cost: bool = False
 
     # Base policy metadata. ``encoder.proprio_dim`` includes these values.
-    base_policy: str = "none"
+    base_policy: str = "dmp"
     base_action_dim: int = 0
 
     # Defaults mirror the tested LIBERO trainer.
     batch_size: int = 256
-    cta_ratio: int = 2
+    cta_ratio: int = 3
     discount: float = 0.985
     soft_target_update_rate: float = 0.005
     reward_bias: float = 0.0

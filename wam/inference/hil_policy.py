@@ -163,7 +163,7 @@ class HilPolicy(PolicyTemplate):
             return action_chunk
 
         if self.res_confidence == "constant":
-            confidence = 0.5
+            confidence = 1
         elif self.res_confidence == "linear":
             confidence = self._linear_confidence
         elif self.res_confidence == "mlp":
