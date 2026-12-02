@@ -364,7 +364,6 @@ def build_policy(
     base_horizon: int,
     use_gripper: bool,
     debug: bool,
-    res_confidence: str | None = None,
 ) -> PolicyTemplate | None:
     if kind == "none":
         return None
@@ -388,12 +387,7 @@ def build_policy(
             action_horizon=action_horizon,
         )
 
-    policy = HilPolicy(
-        checkpoint,
-        data_dir,
-        dof=dof,
-        res_confidence=res_confidence,
-    )
+    policy = HilPolicy(checkpoint, data_dir, dof=dof)
     if policy.encoder_config.kind != kind:
         raise ValueError(
             f"policy {kind} but {checkpoint}/config.json was trained with "
@@ -443,16 +437,6 @@ if __name__ == "__main__":
     parser.add_argument("--res_horizon", type=int, default=8)
     parser.add_argument("--res_leader_port", type=int, default=10001)
     parser.add_argument("--res_follower_port", type=int, default=20001)
-    parser.add_argument(
-        "--res_confidence",
-        choices=["constant", "linear", "mlp", "entropy"],
-        default="constant",
-        help=(
-            "Residual confidence stream: constant 0.5, linear ramp from 0 "
-            "with RES_CONFIDENCE_LINEAR_STEP per episode, the learned MLP "
-            "head, or policy entropy"
-        ),
-    )
 
     # Camera config
     parser.add_argument("--wrist_cam", type=str, default="18475182")
@@ -491,7 +475,6 @@ if __name__ == "__main__":
         base_horizon=args.res_horizon,
         use_gripper=args.res_use_gripper,
         debug=args.debug,
-        res_confidence=args.res_confidence,
     )
 
     teleop = PiZeroTeleop(

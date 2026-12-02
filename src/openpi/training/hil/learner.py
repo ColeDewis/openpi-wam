@@ -28,9 +28,14 @@ from openpi.training.hil import transitions as _transitions
 from serl_launcher.utils.train_utils import concat_batches
 
 AGENT_KINDS = ("bc", "sac", "sac_hybrid_single")
+RES_CONFIDENCE_KINDS = ("constant", "linear", "mlp", "entropy")
 
 
-def update_sets(agent: str, use_intervention_cost: bool) -> tuple[frozenset[str], frozenset[str]]:
+def update_sets(
+    agent: str,
+    use_intervention_cost: bool,
+    needs_confidence: bool = True,
+) -> tuple[frozenset[str], frozenset[str]]:
     """Networks updated on critic-only steps and on full CTA steps."""
     critic_only = {"critic"}
     if agent == "sac_hybrid_single":
@@ -39,7 +44,7 @@ def update_sets(agent: str, use_intervention_cost: bool) -> tuple[frozenset[str]
         critic_only.add("cost_critic")
 
     full_update = critic_only | {"actor", "temperature"}
-    if agent != "bc":
+    if agent != "bc" and needs_confidence:
         full_update.add("confidence")
     if use_intervention_cost:
         full_update.add("intervention")
@@ -61,6 +66,10 @@ class LearnerConfig:
 
     use_gripper: bool = False
     use_intervention_cost: bool = False
+
+    # Residual confidence stream used by wam/inference/main.py. Saved into the
+    # checkpoint config so the actor and learner agree on what is being run.
+    res_confidence: str = "constant"
 
     # Base policy metadata. ``encoder.proprio_dim`` includes these values.
     base_policy: str = "none"
@@ -107,12 +116,21 @@ class LearnerConfig:
         return self.agent == "sac_hybrid_single" and self.use_intervention_cost
 
     @property
+    def needs_confidence_network(self) -> bool:
+        """Only the MLP confidence stream needs a trained confidence head."""
+        return self.res_confidence == "mlp"
+
+    @property
     def critic_only(self) -> frozenset[str]:
-        return update_sets(self.agent, self.uses_intervention_cost)[0]
+        return update_sets(
+            self.agent, self.uses_intervention_cost, self.needs_confidence_network
+        )[0]
 
     @property
     def full_update(self) -> frozenset[str]:
-        return update_sets(self.agent, self.uses_intervention_cost)[1]
+        return update_sets(
+            self.agent, self.uses_intervention_cost, self.needs_confidence_network
+        )[1]
 
     def __post_init__(self):
         if not self.data_dir:
@@ -123,6 +141,11 @@ class LearnerConfig:
             raise ValueError(f"agent must be one of {AGENT_KINDS}, got {self.agent!r}")
         if self.agent == "sac_hybrid_single" and not self.use_gripper:
             raise ValueError("agent='sac_hybrid_single' requires use_gripper=True")
+        if self.res_confidence not in RES_CONFIDENCE_KINDS:
+            raise ValueError(
+                f"res_confidence must be one of {RES_CONFIDENCE_KINDS}, "
+                f"got {self.res_confidence!r}"
+            )
         if self.base_action_dim < 0:
             raise ValueError(f"base_action_dim must be non-negative, got {self.base_action_dim}")
 
@@ -157,6 +180,7 @@ def save_run_config(cfg: LearnerConfig) -> None:
         "action_dim": cfg.action_dim,
         "use_gripper": bool(cfg.use_gripper),
         "use_intervention_cost": bool(cfg.uses_intervention_cost),
+        "res_confidence": getattr(cfg, "res_confidence", "constant"),
         "encoder": dataclasses.asdict(cfg.encoder),
         "base_policy": cfg.base_policy,
         "base_action_dim": cfg.base_action_dim,
@@ -275,7 +299,8 @@ def run(cfg: LearnerConfig) -> None:
     save_run_config(cfg)
     print(
         f"[learner] agent={cfg.agent} use_gripper={cfg.use_gripper} "
-        f"use_intervention_cost={cfg.uses_intervention_cost}"
+        f"use_intervention_cost={cfg.uses_intervention_cost} "
+        f"res_confidence={cfg.res_confidence}"
     )
     print(f"[learner] CRITIC_ONLY={sorted(cfg.critic_only)}")
     print(f"[learner] FULL_UPDATE={sorted(cfg.full_update)}")
