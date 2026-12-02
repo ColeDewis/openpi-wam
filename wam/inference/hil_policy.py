@@ -44,7 +44,6 @@ class HilPolicy(PolicyTemplate):
         *,
         dof: int = 7,
         image_size: tuple[int, int] | None = None,
-        res_confidence: str | None = None,
     ):
         self.checkpoint_dir = str(checkpoint_dir)
         config_path = Path(checkpoint_dir) / "config.json"
@@ -67,6 +66,18 @@ class HilPolicy(PolicyTemplate):
         self.use_intervention_cost = bool(
             config.get("use_intervention_cost", default_cost)
         )
+
+        self.res_confidence = config.get("res_confidence", "constant")
+        if self.res_confidence not in ("constant", "linear", "mlp", "entropy"):
+            raise ValueError(
+                f"unknown res_confidence {self.res_confidence!r}; "
+                "expected 'constant', 'linear', 'mlp' or 'entropy'"
+            )
+        if self.res_confidence in ("mlp", "entropy") and self.agent_kind == "bc":
+            raise ValueError(
+                f"res_confidence={self.res_confidence!r} is only available for "
+                "sac / sac_hybrid_single"
+            )
 
         encoder_config = dict(config["encoder"])
         encoder_config["image_keys"] = tuple(
@@ -99,21 +110,10 @@ class HilPolicy(PolicyTemplate):
             + [ACTION_GRIPPER_SCALE] * int(self.use_gripper),
             np.float32,
         )
-        if res_confidence not in (None, "constant", "linear", "mlp", "entropy"):
-            raise ValueError(
-                f"unknown res_confidence {res_confidence!r}; "
-                "expected 'constant', 'linear', 'mlp', 'entropy' or None"
-            )
-        if res_confidence in ("mlp", "entropy") and self.agent_kind == "bc":
-            raise ValueError(
-                f"res_confidence={res_confidence!r} is only available for "
-                "sac / sac_hybrid_single"
-            )
-        self.res_confidence = res_confidence
         self._linear_confidence = 0.0
         # A residual stream carries one extra scalar: the confidence the
         # controller blends the base and residual torques with.
-        self.action_size = self.action_dim + int(self.res_confidence is not None)
+        self.action_size = self.action_dim + 1
         self.needs_images = True
 
         self.transition_recorder = TransitionRecorder(data_dir, self.algorithm)
@@ -123,7 +123,13 @@ class HilPolicy(PolicyTemplate):
         self._intervened = False
         self._last_obs_enc: dict | None = None
         self._last_action_norm: np.ndarray | None = None
-        self._last_leader_jp: np.ndarray | None = None
+        # A transition's action is only known on the next control step, so one
+        # step is held pending until its next_observation (and leader delta)
+        # arrives.
+        self._pending_obs_enc: dict | None = None
+        self._pending_action_norm: np.ndarray | None = None
+        self._pending_intervened = False
+        self._pending_leader_jp: np.ndarray | None = None
         self._last_reload = time.time()
 
     def reload(self, agent=None):
@@ -139,7 +145,10 @@ class HilPolicy(PolicyTemplate):
         self._intervened = False
         self._last_obs_enc = None
         self._last_action_norm = None
-        self._last_leader_jp = None
+        self._pending_obs_enc = None
+        self._pending_action_norm = None
+        self._pending_intervened = False
+        self._pending_leader_jp = None
 
     def pre_infer(self, obs: dict) -> None:
         self._maybe_reload()
@@ -159,8 +168,6 @@ class HilPolicy(PolicyTemplate):
         self._last_action_norm = action
 
         action_chunk = (action * self.action_scale)[None, :]
-        if self.res_confidence is None:
-            return action_chunk
 
         if self.res_confidence == "constant":
             confidence = 1
@@ -188,20 +195,38 @@ class HilPolicy(PolicyTemplate):
 
     def post_infer(self, obs: dict) -> None:
         state_dict = obs["low_dim"]
-        if self._intervened:
-            action_norm = self._intervention_action_norm(state_dict)
-        else:
-            action_norm = self._last_action_norm
+        leader_jp = np.asarray(state_dict["leader_jp"], np.float32)
 
-        self._last_leader_jp = np.asarray(state_dict["leader_jp"], np.float32)
+        # The action that moves obs[t] -> obs[t+1] is only known now, at t+1.
+        if self._pending_obs_enc is not None:
+            if self._pending_intervened:
+                action_norm = self._intervention_action_norm(
+                    leader_jp - self._pending_leader_jp, state_dict
+                )
+            else:
+                action_norm = self._pending_action_norm
+            self.transition_recorder.add_step(
+                self._pending_obs_enc,
+                action_norm,
+                intervened=self._pending_intervened,
+            )
 
-        self.transition_recorder.add_step(
-            self._last_obs_enc,
-            action_norm,
-            intervened=self._intervened,
-        )
+        self._pending_obs_enc = self._last_obs_enc
+        self._pending_action_norm = self._last_action_norm
+        self._pending_intervened = self._intervened
+        self._pending_leader_jp = leader_jp
 
     def finish(self, success: bool) -> None:
+        # The final observation has no following action, but it is the
+        # next_observation of the last real transition.
+        if self._pending_obs_enc is not None:
+            self.transition_recorder.add_step(
+                self._pending_obs_enc,
+                np.zeros(self.action_dim, np.float32),
+                intervened=self._pending_intervened,
+            )
+            self._pending_obs_enc = None
+
         intervened_steps, total_steps = self.transition_recorder.stats()
         self.transition_recorder.flush(success=success)
 
@@ -226,13 +251,11 @@ class HilPolicy(PolicyTemplate):
         # the larger the policy torque scale the more the base policy is acting on bot
         return np.any(scale < INTERVENTION_POLICY_TORQUE_SCALE_THRESHOLD)
 
-    def _intervention_action_norm(self, state_dict: dict) -> np.ndarray:
-        """Residual the human is applying: change in leader joints since the last step."""
-        leader_jp = np.asarray(state_dict["leader_jp"], np.float32)
-        if self._last_leader_jp is None:
-            action = np.zeros_like(leader_jp)
-        else:
-            action = leader_jp - self._last_leader_jp
+    def _intervention_action_norm(
+        self, leader_delta: np.ndarray, state_dict: dict
+    ) -> np.ndarray:
+        """Human action: the leader movement that produces the next observation."""
+        action = np.asarray(leader_delta, np.float32)
         if self.use_gripper:
             gripper = discrete_gripper(float(state_dict.get("gripper_pos", 0.0)))
             action = np.concatenate([action, [gripper]]).astype(np.float32)
