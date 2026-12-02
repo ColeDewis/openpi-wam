@@ -123,6 +123,7 @@ class HilPolicy(PolicyTemplate):
         self._intervened = False
         self._last_obs_enc: dict | None = None
         self._last_action_norm: np.ndarray | None = None
+        self._last_leader_jp: np.ndarray | None = None
         self._last_reload = time.time()
 
     def reload(self, agent=None):
@@ -138,6 +139,7 @@ class HilPolicy(PolicyTemplate):
         self._intervened = False
         self._last_obs_enc = None
         self._last_action_norm = None
+        self._last_leader_jp = None
 
     def pre_infer(self, obs: dict) -> None:
         self._maybe_reload()
@@ -185,10 +187,13 @@ class HilPolicy(PolicyTemplate):
         return 1.0 / (1.0 + np.exp(np.clip(entropy, -60.0, 60.0)))
 
     def post_infer(self, obs: dict) -> None:
+        state_dict = obs["low_dim"]
         if self._intervened:
-            action_norm = self._intervention_action_norm(obs["low_dim"])
+            action_norm = self._intervention_action_norm(state_dict)
         else:
             action_norm = self._last_action_norm
+
+        self._last_leader_jp = np.asarray(state_dict["leader_jp"], np.float32)
 
         self.transition_recorder.add_step(
             self._last_obs_enc,
@@ -222,10 +227,12 @@ class HilPolicy(PolicyTemplate):
         return np.any(scale < INTERVENTION_POLICY_TORQUE_SCALE_THRESHOLD)
 
     def _intervention_action_norm(self, state_dict: dict) -> np.ndarray:
-        """Residual the human is applying: leader joint positions minus the base."""
-        action = np.asarray(state_dict["leader_jp"], np.float32) - np.asarray(
-            state_dict["policy_jp"], np.float32
-        )
+        """Residual the human is applying: change in leader joints since the last step."""
+        leader_jp = np.asarray(state_dict["leader_jp"], np.float32)
+        if self._last_leader_jp is None:
+            action = np.zeros_like(leader_jp)
+        else:
+            action = leader_jp - self._last_leader_jp
         if self.use_gripper:
             gripper = discrete_gripper(float(state_dict.get("gripper_pos", 0.0)))
             action = np.concatenate([action, [gripper]]).astype(np.float32)
