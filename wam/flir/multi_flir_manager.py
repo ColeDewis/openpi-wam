@@ -5,6 +5,7 @@ from multiprocessing import Process
 from multiprocessing import Queue
 from multiprocessing import Value
 from multiprocessing import shared_memory
+from queue import Empty
 import time
 
 from harvesters.core import Harvester
@@ -87,7 +88,6 @@ def _flir_worker(
     startup_queue,
     frame_id,
     timestamp_ns,
-    consumed,
     lock,
     running_event,
     error_queue,
@@ -109,12 +109,9 @@ def _flir_worker(
         while running_event.is_set():
             try:
                 with device.fetch_buffer(timeout=0.5) as buffer:
-                    if len(buffer.payload.components) == 0:
-                        continue
+                    capture_ts = time.time_ns()
 
-                    with lock:
-                        need_publish = consumed.value or frame_id.value == 0
-                    if not need_publish:
+                    if len(buffer.payload.components) == 0:
                         continue
 
                     component = buffer.payload.components[0]
@@ -140,8 +137,7 @@ def _flir_worker(
                     with lock:
                         shm_array[:] = img
                         frame_id.value += 1
-                        timestamp_ns.value = time.time_ns()
-                        consumed.value = False
+                        timestamp_ns.value = capture_ts
 
             except TimeoutException:
                 continue
@@ -180,7 +176,6 @@ class FLIRProcessStream:
 
         self.frame_id = Value(ctypes.c_uint64, 0)
         self.timestamp_ns = Value(ctypes.c_uint64, 0)
-        self.consumed = Value(ctypes.c_bool, 1)
         self.lock = Lock()
         self.running_event = Event()
         self.startup_queue = Queue()
@@ -200,7 +195,6 @@ class FLIRProcessStream:
                 self.startup_queue,
                 self.frame_id,
                 self.timestamp_ns,
-                self.consumed,
                 self.lock,
                 self.running_event,
                 self.error_queue,
@@ -226,27 +220,71 @@ class FLIRProcessStream:
         )
 
     def read(self, last_seen_id):
-        with self.lock:
+        while True:
+            try:
+                msg = self.error_queue.get_nowait()
+                cprint(f"[FLIR {self.serial_num}] {msg}", "red")
+            except Empty:
+                break
+
+        if self.process is None or not self.process.is_alive():
+            raise RuntimeError(
+                f"FLIR {self.serial_num}: capture process died"
+            )
+
+        if not self.lock.acquire(timeout=0.005):
+            return None, last_seen_id, None
+
+        try:
             current_id = self.frame_id.value
+
             if current_id in (last_seen_id, 0):
                 return None, last_seen_id, None
+
             img = self.shm_array.copy()
             timestamp_ns = self.timestamp_ns.value
-            self.consumed.value = True
-        return img, current_id, timestamp_ns
+
+            return img, current_id, timestamp_ns
+
+        finally:
+            self.lock.release()
 
     def stop(self):
         self.running_event.clear()
+
         if self.process is not None:
             self.process.join(timeout=3.0)
+
             if self.process.is_alive():
                 cprint(
-                    f"WARNING: FLIR process {self.serial_num} did not exit, terminating.",
+                    f"Terminating FLIR {self.serial_num}",
                     "red",
                 )
                 self.process.terminate()
+                self.process.join(timeout=1.0)
+
+            if self.process.is_alive():
+                self.process.kill()
+                self.process.join(timeout=1.0)
+
+            if self.process.is_alive():
+                raise RuntimeError(
+                    f"Unable to stop FLIR {self.serial_num}"
+                )
+
+            self.process = None
+
+        self.shm_array = None
+
         if self.shm is not None:
             self.shm.close()
+
+            try:
+                self.shm.unlink()
+            except FileNotFoundError:
+                pass
+
+            self.shm = None
 
 
 class MultiFLIRManager:

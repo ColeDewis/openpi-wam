@@ -31,6 +31,8 @@ from wam.inference.recorder_receiver import RecorderReceiver
 from wam.inference.udp_handler import TeleopUDPHandler
 
 MAX_STATE_IMAGE_DT_NS = 100_000_000  # 100 ms state/image alignment tolerance
+MAX_IMAGE_AGE_NS = 250_000_000  # 250 ms
+MAX_CAMERA_SKEW_NS = 100_000_000  # 100 ms wrist and front cant be farther than this appart
 
 
 class PiZeroTeleop:
@@ -67,8 +69,9 @@ class PiZeroTeleop:
         )
 
         camera_configs = {
-            "wrist_image": {"serial": wrist_cam_serial},
-            "front_image": {"serial": front_cam_serial},
+            "wrist_img": {"serial": wrist_cam_serial, "exposure_time": 12000, "gain": 8, "fps": 45},
+            "front_img": {"serial": front_cam_serial, "exposure_time": 7000, "gain": 8, "fps": 45},
+
         }
         self.camera_manager = MultiFLIRManager(camera_configs)
         self.camera_manager.start_all()
@@ -85,6 +88,7 @@ class PiZeroTeleop:
         self._state_buffer = collections.deque(maxlen=200)
         self._last_images = {}
         self._last_image_ts = {}
+        self._image_wait_started = time.monotonic_ns()
 
         self.loop_state = "IDLE"
         self.recorder = HDF5Recorder(save_dir="./dataset")
@@ -198,6 +202,43 @@ class PiZeroTeleop:
             return False, None, None
 
         image_ts = max(self._last_image_ts.values())
+        return True, dict(self._last_images), image_ts
+
+    def _read_images(self):
+        new_frames = self.camera_manager.read_all()
+
+        for name, (img_bgr, timestamp_ns) in new_frames.items():
+            proc_img = preprocess_image(img_bgr, out_size=self.image_size)
+            self._last_images[name] = cv2.cvtColor(proc_img, cv2.COLOR_BGR2RGB)
+            self._last_image_ts[name] = timestamp_ns
+
+        now = time.time_ns()
+
+        for name in self.camera_manager.streams:
+            ts = self._last_image_ts.get(name)
+
+            if ts is None:
+                if (time.monotonic_ns() - self._image_wait_started > MAX_IMAGE_AGE_NS):
+                    raise RuntimeError(f"Camera {name}: no frames")
+
+                return False, None, None
+
+            age = now - ts
+
+            if not 0 <= age <= MAX_IMAGE_AGE_NS:
+                raise RuntimeError(
+                    f"Camera {name}: invalid frame age "
+                    f"({age / 1e6:.1f} ms)"
+                )
+
+        oldest = min(self._last_image_ts.values())
+        newest = max(self._last_image_ts.values())
+
+        if newest - oldest > MAX_CAMERA_SKEW_NS:
+            return False, None, None
+
+        image_ts = (oldest + newest) // 2
+
         return True, dict(self._last_images), image_ts
 
     def _read_state(self):
