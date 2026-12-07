@@ -77,7 +77,7 @@ class LearnerConfig:
 
     # Defaults mirror the tested LIBERO trainer.
     batch_size: int = 256
-    cta_ratio: int = 3
+    cta_ratio: int = 2
     discount: float = 0.985
     soft_target_update_rate: float = 0.005
     reward_bias: float = 0.0
@@ -85,7 +85,7 @@ class LearnerConfig:
     target_intervention_rate: float = 0.15
     intervention_window: int = 20
 
-    training_starts: int = 20
+    training_starts: int = 60 # ~1 min of interaction
     max_steps: int = 100_000
     replay_buffer_capacity: int = 100_000
     pretrain_steps: int = 2_000

@@ -121,34 +121,59 @@ def sync_transitions(
     *,
     force_episode_start: bool = False,
 ) -> tuple[int, list[tuple[int, int]]]:
-    """Insert pickles not seen before into ``data_store`` (or just count them).
 
-    Returns the number of transitions added and one ``(intervened_steps,
-    total_steps)`` pair per pickle. The learner uses the pairs to maintain a
-    moving intervention-rate window.
-    """
     directory = Path(directory)
     if not directory.is_dir():
         return 0, []
     added = 0
     episodes = []
+
     for path in sorted(directory.glob("*.pkl")):
         if str(path) in seen:
             continue
-        seen.add(str(path))
         transitions = load_demo(path).transitions
+
         for transition in transitions:
-            # Old pickles used ``active`` for the intervention label.
-            transition.setdefault("intervened", bool(transition.pop("active", False)))
+            transition.setdefault(
+                "intervened",
+                bool(transition.pop("active", False)),
+            )
+
         episodes.append(episode_stats(transitions))
         if data_store is not None:
-            if force_episode_start and hasattr(data_store, "force_episode_start"):
-                data_store.force_episode_start()
+            previous = None
             for transition in transitions:
+                if force_episode_start and hasattr(
+                    data_store, "force_episode_start"
+                ):
+                    new_segment = (
+                        previous is None
+                        or previous["dones"]
+                        or not observations_match(
+                            previous["next_observations"],
+                            transition["observations"],
+                        )
+                    )
+
+                    if new_segment:
+                        data_store.force_episode_start()
+
                 data_store.insert(transition)
+                previous = transition
+
+        seen.add(str(path))
         added += len(transitions)
+
     return added, episodes
 
+def observations_match(a: dict, b: dict) -> bool:
+    if a.keys() != b.keys():
+        return False
+
+    return all(
+        np.array_equal(a[key], b[key])
+        for key in a
+    )
 
 class TransitionRecorder:
     """Accumulates one episode and flushes it as hil-serl transition pickles.

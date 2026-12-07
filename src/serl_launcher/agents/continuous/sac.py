@@ -284,6 +284,13 @@ class SACAgent(flax.struct.PyTreeNode):
         chex.assert_shape(predicted_q, (batch_size,))
         chex.assert_shape(log_probs, (batch_size,))
 
+        data_qs = self.forward_critic(
+            batch["observations"],
+            batch["actions"],
+            rng=critic_rng,
+        )
+        policy_qs = predicted_qs
+
         actor_objective = predicted_q - temperature * log_probs
         actor_loss = -jnp.mean(actor_objective)
 
@@ -291,6 +298,34 @@ class SACAgent(flax.struct.PyTreeNode):
             "actor_loss": actor_loss,
             "temperature": temperature,
             "entropy": -log_probs.mean(),
+
+            # Q-value diagnostics
+            "data_q_mean": data_qs.mean(),
+            "data_q_max": data_qs.max(),
+
+            "policy_q_mean": policy_qs.mean(),
+            "policy_q_max": policy_qs.max(),
+
+            "q_gap": policy_qs.mean() - data_qs.mean(),
+
+            "q_disagreement": policy_qs.std(axis=0).mean(),
+
+            # Action magnitude diagnostics
+            "policy_action_abs_mean": jnp.abs(actions).mean(),
+            "data_action_abs_mean": jnp.abs(batch["actions"]).mean(),
+
+            # Saturation diagnostics
+            "policy_saturation": (
+                jnp.abs(actions) > 0.95
+            ).mean(),
+
+            "data_saturation": (
+                jnp.abs(batch["actions"]) > 0.95
+            ).mean(),
+
+            # Fraction of Q-values above theoretical maximum
+            "policy_q_above_one": (policy_qs > 1.0).mean(),
+            "data_q_above_one": (data_qs > 1.0).mean(),
         }
 
         return actor_loss, info

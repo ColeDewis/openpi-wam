@@ -20,14 +20,14 @@ from wam.inference.policy import PolicyTemplate
 
 # RL actions are 7 delta joint positions + a discrete gripper. The agents work
 # in [-1, 1], so each channel is scaled before being stored and after sampling.
-ACTION_JP_SCALE = 0.03
+ACTION_JP_SCALE = 0.1
 ACTION_GRIPPER_SCALE = 1.0
 
 # The controller reports a per-joint policy torque scale; a human takeover is
 # any scale above this threshold.
 INTERVENTION_POLICY_TORQUE_SCALE_THRESHOLD = 0.7
 
-HIL_POLICY_RELOAD_INTERVAL_S = 30.0
+HIL_POLICY_RELOAD_INTERVAL_S = 20.0
 
 # Linear residual confidence starts at 0 and rises by this amount after every
 # episode, so after 20 episodes the residual policy has full control.
@@ -94,6 +94,18 @@ class HilPolicy(PolicyTemplate):
             use_intervention_cost=self.use_intervention_cost,
         )
         self.agent = self.reload(self.agent)
+
+        print(self.agent.config)
+        for key in [
+            "discount",
+            "backup_entropy",
+            "critic_ensemble_size",
+            "critic_subsample_size",
+            "target_entropy",
+            "reward_bias",
+        ]:
+            print(key, self.agent.config.get(key))
+
 
         self.image_size = tuple(
             self.encoder_config.image_size if image_size is None else image_size
@@ -167,7 +179,16 @@ class HilPolicy(PolicyTemplate):
         self._last_obs_enc = observation
         self._last_action_norm = action
 
-        action_chunk = (action * self.action_scale)[None, :]
+        leader_jp = np.asarray(
+            obs["low_dim"]["leader_jp"],
+            dtype=np.float32,
+        )
+
+        # RL finds a delta but we send the absolute jp to robot
+        delta_jp = action * self.action_scale
+        target_jp = leader_jp + delta_jp
+
+        action_chunk = target_jp[None, :]
 
         if self.res_confidence == "constant":
             confidence = 1
@@ -182,8 +203,6 @@ class HilPolicy(PolicyTemplate):
                 np.float32,
             )
             confidence = self._entropy_to_confidence(entropy)
-            print("ENTROPY: ", entropy)
-        print("res_confidence: ", confidence)
 
         confidence = np.asarray(confidence, np.float32).reshape(1, 1)
         return np.concatenate([action_chunk, confidence], axis=-1)
@@ -205,6 +224,7 @@ class HilPolicy(PolicyTemplate):
                 )
             else:
                 action_norm = self._pending_action_norm
+
             self.transition_recorder.add_step(
                 self._pending_obs_enc,
                 action_norm,
