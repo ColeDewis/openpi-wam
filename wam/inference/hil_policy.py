@@ -20,7 +20,7 @@ from wam.inference.policy import PolicyTemplate
 
 # RL actions are 7 delta joint positions + a discrete gripper. The agents work
 # in [-1, 1], so each channel is scaled before being stored and after sampling.
-ACTION_JP_SCALE = 0.1
+ACTION_JP_SCALE = 0.02
 ACTION_GRIPPER_SCALE = 1.0
 
 # The controller reports a per-joint policy torque scale; a human takeover is
@@ -218,12 +218,17 @@ class HilPolicy(PolicyTemplate):
 
         # The action that moves obs[t] -> obs[t+1] is only known now, at t+1.
         if self._pending_obs_enc is not None:
-            if self._pending_intervened:
-                action_norm = self._intervention_action_norm(
-                    leader_jp - self._pending_leader_jp, state_dict
-                )
-            else:
-                action_norm = self._pending_action_norm
+            # if self._pending_intervened:
+            #     action_norm = self._intervention_action_norm(
+            #         leader_jp - self._pending_leader_jp, state_dict
+            #     )
+            # else:
+            #     action_norm = self._pending_action_norm
+            #
+            action_norm = self._intervention_action_norm(
+                leader_jp - self._pending_leader_jp, state_dict
+            )
+
 
             self.transition_recorder.add_step(
                 self._pending_obs_enc,

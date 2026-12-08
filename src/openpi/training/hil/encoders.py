@@ -41,7 +41,7 @@ class EncoderConfig:
     kind: str = "hilserl"
 
     # Camera keys, shared by all encoders (the images feed the VLA for rltoken).
-    image_keys: tuple[str, str] = ("front_image", "wrist_image")
+    image_keys: tuple[str, ...] = ("front_image", "wrist_image")
 
     # hilserl
     hilserl_encoder_type: str = "resnet-pretrained"
@@ -72,7 +72,10 @@ class EncoderConfig:
             raise ValueError(f"encoder kind must be one of {ENCODER_KINDS}, got {self.kind!r}")
         # JSON round-trips tuples as lists; normalize so a checkpoint's
         # config.json rebuilds the same observation space.
-        self.image_keys = tuple(self.image_keys)
+        if isinstance(self.image_keys, str):
+            self.image_keys = (self.image_keys,)
+        else:
+            self.image_keys = tuple(self.image_keys)
         self.image_size = tuple(self.image_size)
         if self.proprio_dim < 0:
             raise ValueError(f"proprio_dim must be non-negative, got {self.proprio_dim}")

@@ -31,8 +31,85 @@ from wam.inference.recorder_receiver import RecorderReceiver
 from wam.inference.udp_handler import TeleopUDPHandler
 
 MAX_STATE_IMAGE_DT_NS = 100_000_000  # 100 ms state/image alignment tolerance
-MAX_IMAGE_AGE_NS = 250_000_000  # 250 ms
-MAX_CAMERA_SKEW_NS = 100_000_000  # 100 ms wrist and front cant be farther than this appart
+MAX_IMAGE_AGE_NS = 350_000_000  # 350 ms
+MAX_CAMERA_SKEW_NS = 200_000_000  # 200 ms wrist and front cant be farther than this appart
+
+
+class TeleopDemoRecorder:
+    """Record full human episodes without a policy network or policy UDP sender."""
+
+    def __init__(self, data_dir, *, dof, action_scale,
+                 use_gripper=False):
+        from openpi.training.hil.encoders import EncoderConfig
+        from openpi.training.hil.transitions import TransitionRecorder
+        from wam.inference.hil_encoder import make_encoder, discrete_gripper
+
+        self.dof = dof
+        self.action_scale = np.float32(action_scale)
+        self.use_gripper = use_gripper
+        self.action_dim = dof + int(use_gripper)
+        self.image_size = (128, 128)
+        self._discrete_gripper = discrete_gripper
+        config = EncoderConfig(
+            kind="hilserl", image_keys=("wrist_image",),
+            image_size=self.image_size, proprio_dim=dof + int(use_gripper),
+            base_action_dim=0,
+        )
+        self.encoder = make_encoder(config, self.image_size, use_gripper=use_gripper)
+        # Existing HG-Dagger recorder writes only demo/; the pickle format is
+        # identical to RLPD. Every sample here is explicitly human-controlled.
+        self.recorder = TransitionRecorder(data_dir, algorithm="hgdagger")
+        self.start()
+
+    def start(self):
+        self.recorder.reset()
+        self._pending_obs = None
+        self._pending_jp = None
+        self._pending_ts = None
+        self._steps = 0
+        self._clipped = 0
+
+    def add_observation(self, obs):
+        state = obs["low_dim"]
+        ts = int(state["timestamp_ns"])
+        # Do not create transitions from the same or an older telemetry packet.
+        if self._pending_ts is not None and ts <= self._pending_ts:
+            return
+        jp = np.asarray(state["leader_jp"], np.float32).copy()
+        if jp.shape != (self.dof,) or not np.all(np.isfinite(jp)):
+            raise ValueError("Invalid leader_jp in demonstration")
+        encoded = {key: np.asarray(value).copy()
+                   for key, value in self.encoder.encode(obs).items()}
+        if self._pending_obs is not None:
+            # Match the online realized-displacement convention. No extra 5x.
+            delta = (jp - self._pending_jp)[:self.active_joints]
+            normalized = delta / self.action_scale
+            self._clipped += int(np.count_nonzero(np.abs(normalized) > 1))
+            action = np.zeros(self.action_dim, np.float32)
+            action[:self.active_joints] = np.clip(normalized, -1, 1)
+            if self.use_gripper:
+                action[-1] = self._discrete_gripper(float(state["gripper_pos"]))
+            self.recorder.add_step(self._pending_obs, action, intervened=True)
+            self._steps += 1
+        self._pending_obs = encoded
+        self._pending_jp = jp
+        self._pending_ts = ts
+
+    def finish(self, success):
+        if not success or self._steps == 0:
+            self.start()
+            cprint("[DEMO] Discarded (failed or fewer than two observations)", "yellow")
+            return []
+        # The last observation is a next_observation, not a new transition.
+        self.recorder.add_step(self._pending_obs, np.zeros(self.action_dim, np.float32),
+                               intervened=True)
+        paths = self.recorder.flush(success=True)
+        pct = 100 * self._clipped / (self._steps * self.active_joints)
+        cprint(f"[DEMO] Saved {self._steps} transitions; clipped arm components={pct:.1f}%", "green")
+        for path in paths:
+            cprint(f"[DEMO] {path}", "green")
+        self.start()
+        return paths
 
 
 class PiZeroTeleop:
@@ -69,8 +146,8 @@ class PiZeroTeleop:
         )
 
         camera_configs = {
-            "wrist_img": {"serial": wrist_cam_serial, "exposure_time": 12000, "gain": 8, "fps": 45},
-            "front_img": {"serial": front_cam_serial, "exposure_time": 7000, "gain": 8, "fps": 45},
+            "wrist_image": {"serial": wrist_cam_serial, "exposure_time": 12000, "gain": 8, "fps": 45},
+            # "front_image": {"serial": front_cam_serial, "exposure_time": 7000, "gain": 8, "fps": 45},
 
         }
         self.camera_manager = MultiFLIRManager(camera_configs)
@@ -370,7 +447,7 @@ class PiZeroTeleop:
                 obs["low_dim"] = state_dict
 
                 if self.debug and not self._update_displays(
-                    obs["front_image"], obs["wrist_image"]
+                    obs.get("front_image"), obs.get("wrist_image")
                 ):
                     cprint("Quitting...", "red")
                     break

@@ -233,6 +233,7 @@ class SACAgent(flax.struct.PyTreeNode):
 
         # Minimum Q across (subsampled) ensemble members
         target_next_min_q = target_next_qs.min(axis=0)
+        target_next_min_q = jnp.clip(target_next_min_q, 0.0, 1.0)
         chex.assert_shape(target_next_min_q, (batch_size,))
 
         target_q = (
