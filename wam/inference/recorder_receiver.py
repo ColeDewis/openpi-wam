@@ -1,20 +1,4 @@
-"""UDP receiver for the WAM recorder/controller packet.
-
-Two packet layouts are accepted:
-
-1. The original ``RecorderPayload`` (6 arrays of doubles + gripper + one
-   timestamp).  It exposes ``follower_jp``, ``follower_jv``,
-   ``follower_ext_torque``, ``leader_jp``, ``leader_jv``, ``leader_ext_torque``,
-   the follower cartesian pose, the gripper state, and ``timestamp_ns``.
-2. The extended payload used by the base-policy + residual-policy setup.  It
-   carries 17 DOF-length arrays (including ``policy_jp`` / ``res_policy_jp``),
-   follower/leader cartesian poses and quaternions, gripper state, and two
-   chunk-end timestamps.
-
-The extended layout is parsed into the same keys as before where possible, so
-``wam/inference/main.py`` keeps working unchanged.  The extra fields are added
-verbatim so callers can use the base policy's ``policy_jp`` directly.
-"""
+"""UDP receiver for the WAM recorder/controller packet."""
 
 import socket
 import struct
@@ -30,15 +14,6 @@ class RecorderReceiver:
         self.dof = dof
         self.recv_port = recv_port
 
-        # Original RecorderPayload:
-        #   follower_jp, follower_jv, follower_ext_torque,
-        #   leader_jp, leader_jv, leader_ext_torque,
-        #   follower_cart_pos(3), follower_cart_rot(4),
-        #   gripper_pos, gripper_vel, gripper_torque, timestamp_ns
-        num_doubles = (6 * self.dof) + 10
-        self.fmt = f"<{num_doubles}dQ"
-        self.packet_size = struct.calcsize(self.fmt)
-
         # Extended payload (base policy + residual policy):
         #   17 DOF-length arrays:
         #     follower_jp, follower_jv, follower_dyngravcomp_torque,
@@ -52,9 +27,10 @@ class RecorderReceiver:
         #   gripper_pos, gripper_vel, gripper_torque
         #   'Q' = time_to_chunk_end (ns)
         #   'Q' = res_time_to_chunk_end (ns)
-        ext_num_doubles = (17 * self.dof) + 17
-        self.ext_fmt = f"<{ext_num_doubles}dQQ"
-        self.ext_packet_size = struct.calcsize(self.ext_fmt)
+        #   gripper_cmd, manual_gripper_active
+        num_doubles = (17 * self.dof) + 17
+        self.fmt = f"<{num_doubles}dQQdd"
+        self.packet_size = struct.calcsize(self.fmt)
 
         # Receiver Socket
         self.sock_recv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -63,8 +39,7 @@ class RecorderReceiver:
             self.sock_recv.setblocking(False)  # noqa: FBT003
             print(
                 f"UDP [Recorder]: Listening on port {self.recv_port} for "
-                f"{self.packet_size}-byte (legacy) or {self.ext_packet_size}-byte "
-                "(extended) packets"
+                f"{self.packet_size}-byte packets"
             )
         except OSError as e:
             print(f"Error binding to port {self.recv_port}: {e}")
@@ -76,7 +51,7 @@ class RecorderReceiver:
             return []
 
         packets = []
-        max_size = max(self.packet_size, self.ext_packet_size) + 64
+        max_size = self.packet_size + 64
         while True:
             try:
                 data, _ = self.sock_recv.recvfrom(max_size)
@@ -86,13 +61,11 @@ class RecorderReceiver:
                 print(f"Receive Error: {e}")
                 break
             if len(data) == self.packet_size:
-                packets.append(self._unpack_legacy(data))
-            elif len(data) == self.ext_packet_size:
-                packets.append(self._unpack_extended(data))
+                packets.append(self._unpack(data))
             else:
                 print(
-                    f"⚠️ Dropping packet! Expected {self.packet_size} (legacy) or "
-                    f"{self.ext_packet_size} (extended) bytes, got {len(data)} bytes."
+                    f"⚠️ Dropping packet! Expected {self.packet_size} bytes, "
+                    f"got {len(data)} bytes."
                 )
         return packets
 
@@ -106,39 +79,8 @@ class RecorderReceiver:
         packets = self.receive_all_new()
         return packets[-1] if packets else None
 
-    def _unpack_legacy(self, data):
+    def _unpack(self, data):
         unpacked = struct.unpack(self.fmt, data)
-
-        idx_follower_jp = 0
-        idx_follower_jv = self.dof
-        idx_follower_ext_tau = self.dof * 2
-        idx_leader_jp = self.dof * 3
-        idx_leader_jv = self.dof * 4
-        idx_leader_ext_tau = self.dof * 5
-        idx_follower_cart_pos = self.dof * 6
-        idx_follower_cart_rot = self.dof * 6 + 3
-        idx_gripper_pos = self.dof * 6 + 7
-        idx_gripper_vel = self.dof * 6 + 8
-        idx_gripper_torque = self.dof * 6 + 9
-        idx_timestamp = self.dof * 6 + 10
-
-        return {
-            "follower_jp": list(unpacked[idx_follower_jp:idx_follower_jv]),
-            "follower_jv": list(unpacked[idx_follower_jv:idx_follower_ext_tau]),
-            "follower_ext_torque": list(unpacked[idx_follower_ext_tau:idx_leader_jp]),
-            "leader_jp": list(unpacked[idx_leader_jp:idx_leader_jv]),
-            "leader_jv": list(unpacked[idx_leader_jv:idx_leader_ext_tau]),
-            "leader_ext_torque": list(unpacked[idx_leader_ext_tau:idx_follower_cart_pos]),
-            "follower_cart_pos": list(unpacked[idx_follower_cart_pos:idx_follower_cart_rot]),
-            "follower_cart_rot": list(unpacked[idx_follower_cart_rot:idx_gripper_pos]),
-            "gripper_pos": unpacked[idx_gripper_pos],
-            "gripper_vel": unpacked[idx_gripper_vel],
-            "gripper_torque": unpacked[idx_gripper_torque],
-            "timestamp_ns": unpacked[idx_timestamp],
-        }
-
-    def _unpack_extended(self, data):
-        unpacked = struct.unpack(self.ext_fmt, data)
         recv_ts_ns = time.time_ns()  # capture immediately on arrival
         dof = self.dof
 
@@ -168,6 +110,8 @@ class RecorderReceiver:
         idx_gripper_torque = dof * 17 + 16
         idx_time_to_chunk_end = dof * 17 + 17
         idx_res_time_to_chunk_end = dof * 17 + 18
+        idx_gripper_cmd = dof * 17 + 19
+        idx_manual_gripper_active = dof * 17 + 20
 
         follower_quat_wxyz = list(unpacked[idx_follower_quat:idx_leader_cart_pos])
         leader_quat_wxyz = list(unpacked[idx_leader_quat:idx_gripper_pos])
@@ -201,6 +145,8 @@ class RecorderReceiver:
             "gripper_torque": unpacked[idx_gripper_torque],
             "time_to_chunk_end_ns": unpacked[idx_time_to_chunk_end],
             "res_time_to_chunk_end_ns": unpacked[idx_res_time_to_chunk_end],
+            "gripper_cmd": unpacked[idx_gripper_cmd],
+            "manual_gripper_active": unpacked[idx_manual_gripper_active],
             "timestamp_ns": recv_ts_ns,
             # Compatibility aliases for the original consumer in main.py.
             "follower_ext_torque": filtered_environment_torque,

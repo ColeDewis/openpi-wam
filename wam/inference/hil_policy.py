@@ -17,14 +17,13 @@ from openpi.training.hil.transitions import TransitionRecorder
 from wam.inference.hil_encoder import discrete_gripper
 from wam.inference.hil_encoder import make_encoder
 from wam.inference.policy import PolicyTemplate
+from wam.inference.wam_actions import JointActionNormalizer
 
-# RL actions are 7 delta joint positions + a discrete gripper. The agents work
-# in [-1, 1], so each channel is scaled before being stored and after sampling.
-ACTION_JP_SCALE = 0.02
-ACTION_GRIPPER_SCALE = 1.0
+# RL actions are 7 normalized absolute joint positions + an optional gripper.
+# The agents work in [-1, 1]. The gripper channel is not rescaled.
 
 # The controller reports a per-joint policy torque scale; a human takeover is
-# any scale above this threshold.
+# any scale below this threshold.
 INTERVENTION_POLICY_TORQUE_SCALE_THRESHOLD = 0.7
 
 HIL_POLICY_RELOAD_INTERVAL_S = 20.0
@@ -132,12 +131,7 @@ class HilPolicy(PolicyTemplate):
             use_gripper=self.use_gripper,
         )
 
-        joint_dim = self.action_dim - int(self.use_gripper)
-        self.action_scale = np.array(
-            [ACTION_JP_SCALE] * joint_dim
-            + [ACTION_GRIPPER_SCALE] * int(self.use_gripper),
-            np.float32,
-        )
+        self.action_normalizer = JointActionNormalizer()
         self._linear_confidence = 0.0
         # A residual stream carries one extra scalar: the confidence the
         # controller blends the base and residual torques with.
@@ -153,13 +147,12 @@ class HilPolicy(PolicyTemplate):
         self._intervened = False
         self._last_obs_enc: dict | None = None
         self._last_action_norm: np.ndarray | None = None
-        # A transition's action is only known on the next control step, so one
-        # step is held pending until its next_observation (and leader delta)
-        # arrives.
+        # A human joint target is only known on the next control step, so one
+        # step is held pending until its next_observation arrives.
         self._pending_obs_enc: dict | None = None
         self._pending_action_norm: np.ndarray | None = None
         self._pending_intervened = False
-        self._pending_leader_jp: np.ndarray | None = None
+        self._pending_gripper_cmd: float | None = None
         self._last_reload = time.time()
 
     def reload(self, agent=None):
@@ -178,7 +171,7 @@ class HilPolicy(PolicyTemplate):
         self._pending_obs_enc = None
         self._pending_action_norm = None
         self._pending_intervened = False
-        self._pending_leader_jp = None
+        self._pending_gripper_cmd = None
 
     def pre_infer(self, obs: dict) -> None:
         if self.demo_only:
@@ -203,14 +196,13 @@ class HilPolicy(PolicyTemplate):
         self._last_obs_enc = observation
         self._last_action_norm = action
 
-        leader_jp = np.asarray(
-            obs["low_dim"]["leader_jp"],
-            dtype=np.float32,
-        )
-
-        # RL finds a delta but we send the absolute jp to robot
-        delta_jp = action * self.action_scale
-        target_jp = leader_jp + delta_jp
+        # Unnormalize only the joint targets; keep the gripper action unchanged.
+        joint_dim = self.action_dim - int(self.use_gripper)
+        target_jp = self.action_normalizer.unnormalize(action[:joint_dim])
+        if self.use_gripper:
+            if not np.isfinite(action[-1]):
+                raise ValueError("Non-finite gripper action")
+            target_jp = np.concatenate([target_jp, action[joint_dim:]])
 
         action_chunk = target_jp[None, :]
 
@@ -238,32 +230,28 @@ class HilPolicy(PolicyTemplate):
 
     def post_infer(self, obs: dict) -> None:
         state_dict = obs["low_dim"]
-        leader_jp = np.asarray(state_dict["leader_jp"], np.float32)
 
-        # The action that moves obs[t] -> obs[t+1] is only known now, at t+1.
+        # The human action that moves obs[t] -> obs[t+1] is only known now, at t+1.
         if self._pending_obs_enc is not None:
-            # if self._pending_intervened:
-            #     action_norm = self._intervention_action_norm(
-            #         leader_jp - self._pending_leader_jp, state_dict
-            #     )
-            # else:
-            #     action_norm = self._pending_action_norm
-            #
-            action_norm = self._intervention_action_norm(
-                leader_jp - self._pending_leader_jp, state_dict
-            )
-
+            if self._pending_intervened:
+                action_norm = self._intervention_action_norm(state_dict)
+            else:
+                action_norm = self._pending_action_norm.copy()
+            if self._pending_gripper_cmd is not None:
+                action_norm[-1] = self._pending_gripper_cmd
 
             self.transition_recorder.add_step(
                 self._pending_obs_enc,
                 action_norm,
-                intervened=self._pending_intervened,
+                intervened=self._pending_intervened or self._pending_gripper_cmd is not None,
             )
 
         self._pending_obs_enc = self._last_obs_enc
         self._pending_action_norm = self._last_action_norm
         self._pending_intervened = self._intervened
-        self._pending_leader_jp = leader_jp
+        self._pending_gripper_cmd = None
+        if self.use_gripper and state_dict.get("manual_gripper_active", False):
+            self._pending_gripper_cmd = discrete_gripper(float(state_dict["gripper_cmd"]))
 
     def finish(self, success: bool) -> None:
         if self.demo_only and not success:
@@ -303,15 +291,9 @@ class HilPolicy(PolicyTemplate):
         # the larger the policy torque scale the more the base policy is acting on bot
         return np.any(scale < INTERVENTION_POLICY_TORQUE_SCALE_THRESHOLD)
 
-    def _intervention_action_norm(
-        self, leader_delta: np.ndarray, state_dict: dict
-    ) -> np.ndarray:
-        """Human action: the leader movement that produces the next observation."""
-        action = np.asarray(leader_delta, np.float32)
-        if self.use_gripper:
-            gripper = discrete_gripper(float(state_dict.get("gripper_pos", 0.0)))
-            action = np.concatenate([action, [gripper]]).astype(np.float32)
-        return np.clip(action / self.action_scale, -1.0, 1.0)
+    def _intervention_action_norm(self, state_dict: dict) -> np.ndarray:
+        """Human action: the absolute leader target at the next observation."""
+        return self.action_normalizer.demonstration_action(state_dict, self.use_gripper)
 
     def _maybe_reload(self) -> None:
         """Pick up a newer learner checkpoint without restarting the actor."""
@@ -323,4 +305,3 @@ class HilPolicy(PolicyTemplate):
             cprint("[HIL] policy checkpoint reloaded", "green")
         except Exception as e:
             cprint(f"[HIL] policy reload skipped: {e}", "yellow")
-
