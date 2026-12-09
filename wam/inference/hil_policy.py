@@ -44,10 +44,26 @@ class HilPolicy(PolicyTemplate):
         *,
         dof: int = 7,
         image_size: tuple[int, int] | None = None,
+        demo_only: bool = False,
     ):
+        self.demo_only = demo_only
         self.checkpoint_dir = str(checkpoint_dir)
-        config_path = Path(checkpoint_dir) / "config.json"
-        config = json.loads(config_path.read_text())
+        if demo_only:
+            config = {
+                "algorithm": "rlpd",
+                "action_dim": dof,
+                "use_gripper": False,
+                "agent": "sac",
+                "encoder": {
+                    "kind": "hilserl",
+                    "image_keys": ("wrist_image",),
+                    "proprio_dim": dof,
+                    "base_action_dim": 0,
+                },
+            }
+        else:
+            config_path = Path(checkpoint_dir) / "config.json"
+            config = json.loads(config_path.read_text())
 
         self.algorithm = config["algorithm"]
         self.action_dim = int(config["action_dim"])
@@ -85,27 +101,27 @@ class HilPolicy(PolicyTemplate):
         )
         self.encoder_config = EncoderConfig(**encoder_config)
 
-        self.agent = make_encoder_agent(
-            self.agent_kind,
-            self.encoder_config,
-            seed=0,
-            action_dim=self.action_dim,
-            use_gripper=self.use_gripper,
-            use_intervention_cost=self.use_intervention_cost,
-        )
-        self.agent = self.reload(self.agent)
+        if not demo_only:
+            self.agent = make_encoder_agent(
+                self.agent_kind,
+                self.encoder_config,
+                seed=0,
+                action_dim=self.action_dim,
+                use_gripper=self.use_gripper,
+                use_intervention_cost=self.use_intervention_cost,
+            )
+            self.agent = self.reload(self.agent)
 
-        print(self.agent.config)
-        for key in [
-            "discount",
-            "backup_entropy",
-            "critic_ensemble_size",
-            "critic_subsample_size",
-            "target_entropy",
-            "reward_bias",
-        ]:
-            print(key, self.agent.config.get(key))
-
+            print(self.agent.config)
+            for key in [
+                "discount",
+                "backup_entropy",
+                "critic_ensemble_size",
+                "critic_subsample_size",
+                "target_entropy",
+                "reward_bias",
+            ]:
+                print(key, self.agent.config.get(key))
 
         self.image_size = tuple(
             self.encoder_config.image_size if image_size is None else image_size
@@ -128,7 +144,9 @@ class HilPolicy(PolicyTemplate):
         self.action_size = self.action_dim + 1
         self.needs_images = True
 
-        self.transition_recorder = TransitionRecorder(data_dir, self.algorithm)
+        self.transition_recorder = TransitionRecorder(
+            data_dir, "hgdagger" if demo_only else self.algorithm
+        )
         self.dof = dof
         self._argmax = self.agent_kind == "bc"
         self._rng = jax.random.PRNGKey(0)
@@ -163,11 +181,17 @@ class HilPolicy(PolicyTemplate):
         self._pending_leader_jp = None
 
     def pre_infer(self, obs: dict) -> None:
+        if self.demo_only:
+            self._intervened = True
+            return
         self._maybe_reload()
         self._intervened = self._detect_intervention(obs["low_dim"])
 
-    def infer(self, obs: dict) -> np.ndarray:
+    def infer(self, obs: dict) -> np.ndarray | None:
         observation = self.encoder.encode(obs)
+        if self.demo_only:
+            self._last_obs_enc = observation
+            return None
         self._rng, key = jax.random.split(self._rng)
         action = np.asarray(
             self.agent.sample_actions(
@@ -242,6 +266,9 @@ class HilPolicy(PolicyTemplate):
         self._pending_leader_jp = leader_jp
 
     def finish(self, success: bool) -> None:
+        if self.demo_only and not success:
+            self.start()
+            return
         # The final observation has no following action, but it is the
         # next_observation of the last real transition.
         if self._pending_obs_enc is not None:
@@ -296,3 +323,4 @@ class HilPolicy(PolicyTemplate):
             cprint("[HIL] policy checkpoint reloaded", "green")
         except Exception as e:
             cprint(f"[HIL] policy reload skipped: {e}", "yellow")
+

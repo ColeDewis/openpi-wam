@@ -6,7 +6,13 @@ uv run python -m wam.inference.main \
     --base_action_dim 8 \
     --res_policy hilserl \
     --res_checkpoint /home/serg/projects/openpi-wam/checkpoints/hil/test_rlpd \
-    --res_data_dir /home/serg/projects/openpi-wam/interventions/test
+    --res_data_dir /home/serg/projects/openpi-wam/interventions/test_rlpd
+
+pure teleop offline intialization
+
+uv run python -m wam.inference.main \
+    --demo_only \
+    --res_data_dir /home/serg/projects/openpi-wam/interventions/test_rlpd
     """
 
 import argparse
@@ -33,83 +39,6 @@ from wam.inference.udp_handler import TeleopUDPHandler
 MAX_STATE_IMAGE_DT_NS = 100_000_000  # 100 ms state/image alignment tolerance
 MAX_IMAGE_AGE_NS = 350_000_000  # 350 ms
 MAX_CAMERA_SKEW_NS = 200_000_000  # 200 ms wrist and front cant be farther than this appart
-
-
-class TeleopDemoRecorder:
-    """Record full human episodes without a policy network or policy UDP sender."""
-
-    def __init__(self, data_dir, *, dof, action_scale,
-                 use_gripper=False):
-        from openpi.training.hil.encoders import EncoderConfig
-        from openpi.training.hil.transitions import TransitionRecorder
-        from wam.inference.hil_encoder import make_encoder, discrete_gripper
-
-        self.dof = dof
-        self.action_scale = np.float32(action_scale)
-        self.use_gripper = use_gripper
-        self.action_dim = dof + int(use_gripper)
-        self.image_size = (128, 128)
-        self._discrete_gripper = discrete_gripper
-        config = EncoderConfig(
-            kind="hilserl", image_keys=("wrist_image",),
-            image_size=self.image_size, proprio_dim=dof + int(use_gripper),
-            base_action_dim=0,
-        )
-        self.encoder = make_encoder(config, self.image_size, use_gripper=use_gripper)
-        # Existing HG-Dagger recorder writes only demo/; the pickle format is
-        # identical to RLPD. Every sample here is explicitly human-controlled.
-        self.recorder = TransitionRecorder(data_dir, algorithm="hgdagger")
-        self.start()
-
-    def start(self):
-        self.recorder.reset()
-        self._pending_obs = None
-        self._pending_jp = None
-        self._pending_ts = None
-        self._steps = 0
-        self._clipped = 0
-
-    def add_observation(self, obs):
-        state = obs["low_dim"]
-        ts = int(state["timestamp_ns"])
-        # Do not create transitions from the same or an older telemetry packet.
-        if self._pending_ts is not None and ts <= self._pending_ts:
-            return
-        jp = np.asarray(state["leader_jp"], np.float32).copy()
-        if jp.shape != (self.dof,) or not np.all(np.isfinite(jp)):
-            raise ValueError("Invalid leader_jp in demonstration")
-        encoded = {key: np.asarray(value).copy()
-                   for key, value in self.encoder.encode(obs).items()}
-        if self._pending_obs is not None:
-            # Match the online realized-displacement convention. No extra 5x.
-            delta = (jp - self._pending_jp)[:self.active_joints]
-            normalized = delta / self.action_scale
-            self._clipped += int(np.count_nonzero(np.abs(normalized) > 1))
-            action = np.zeros(self.action_dim, np.float32)
-            action[:self.active_joints] = np.clip(normalized, -1, 1)
-            if self.use_gripper:
-                action[-1] = self._discrete_gripper(float(state["gripper_pos"]))
-            self.recorder.add_step(self._pending_obs, action, intervened=True)
-            self._steps += 1
-        self._pending_obs = encoded
-        self._pending_jp = jp
-        self._pending_ts = ts
-
-    def finish(self, success):
-        if not success or self._steps == 0:
-            self.start()
-            cprint("[DEMO] Discarded (failed or fewer than two observations)", "yellow")
-            return []
-        # The last observation is a next_observation, not a new transition.
-        self.recorder.add_step(self._pending_obs, np.zeros(self.action_dim, np.float32),
-                               intervened=True)
-        paths = self.recorder.flush(success=True)
-        pct = 100 * self._clipped / (self._steps * self.active_joints)
-        cprint(f"[DEMO] Saved {self._steps} transitions; clipped arm components={pct:.1f}%", "green")
-        for path in paths:
-            cprint(f"[DEMO] {path}", "green")
-        self.start()
-        return paths
 
 
 class PiZeroTeleop:
@@ -181,8 +110,9 @@ class PiZeroTeleop:
         )
 
     def _make_sender(self, policy: PolicyTemplate | None, port: int):
-        if policy is None:
+        if policy is None or getattr(policy, "demo_only", False):
             return None
+
         return TeleopUDPHandler(
             self.remote_ip,
             port,
@@ -482,7 +412,10 @@ def build_policy(
     base_horizon: int,
     use_gripper: bool,
     debug: bool,
+    demo_only: bool = False,
 ) -> PolicyTemplate | None:
+    if demo_only:
+        return HilPolicy(checkpoint, data_dir, dof=dof, demo_only=True)
     if kind == "none":
         return None
     if kind == "dmp":
@@ -530,7 +463,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--base_policy",
         choices=["none", "dmp", "openpi", "hilserl", "rltoken", "timm"],
-        default="dmp",
+        default="none",
     )
     parser.add_argument("--base_trajectory", type=str, default="/home/serg/projects/wam-ros-docker/wam_ws/src/wam_haptic_dmps/dataset/episode_0.hdf5")
     parser.add_argument("--base_checkpoint", type=str, default="")
@@ -545,7 +478,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--res_policy",
         choices=["none", "dmp", "openpi", "hilserl", "rltoken", "timm"],
-        default="hilserl",
+        default="none",
     )
     parser.add_argument("--res_checkpoint", type=str, default="")
     parser.add_argument("--res_config", type=str, default="haptic_wam_pi05")
@@ -566,7 +499,11 @@ if __name__ == "__main__":
     parser.add_argument("--loop_hz", type=int, default=10)
     parser.add_argument("--action_horizon", type=int, default=5)
 
+    parser.add_argument("--demo_only", action="store_true")
+
     args = parser.parse_args()
+    if args.demo_only and (args.base_policy != "none" or args.offline):
+        parser.error("--demo_only requires --base_policy none and real robot telemetry")
 
     base_policy = build_policy(
         args.base_policy,
@@ -593,6 +530,7 @@ if __name__ == "__main__":
         base_horizon=args.res_horizon,
         use_gripper=args.res_use_gripper,
         debug=args.debug,
+        demo_only=args.demo_only,
     )
 
     teleop = PiZeroTeleop(
