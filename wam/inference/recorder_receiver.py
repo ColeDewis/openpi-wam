@@ -143,10 +143,10 @@ class RecorderReceiver:
             "gripper_pos": unpacked[idx_gripper_pos],
             "gripper_vel": unpacked[idx_gripper_vel],
             "gripper_torque": unpacked[idx_gripper_torque],
-            "time_to_chunk_end_ns": unpacked[idx_time_to_chunk_end],
-            "res_time_to_chunk_end_ns": unpacked[idx_res_time_to_chunk_end],
             "gripper_cmd": unpacked[idx_gripper_cmd],
             "manual_gripper_active": unpacked[idx_manual_gripper_active],
+            "time_to_chunk_end_ns": unpacked[idx_time_to_chunk_end],
+            "res_time_to_chunk_end_ns": unpacked[idx_res_time_to_chunk_end],
             "timestamp_ns": recv_ts_ns,
             # Compatibility aliases for the original consumer in main.py.
             "follower_ext_torque": filtered_environment_torque,
