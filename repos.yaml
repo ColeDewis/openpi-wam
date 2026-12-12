@@ -1,0 +1,5 @@
+repositories:
+  third_party/policy_interface:
+    type: git
+    url: https://gitlab.com/sergey-khl/policy_interface.git
+    version: main

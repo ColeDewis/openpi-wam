@@ -23,6 +23,7 @@ resolution-markers = [
 members = [
     "openpi",
     "openpi-client",
+    "policy-interface",
 ]
 overrides = [
     { name = "av", specifier = "==14.2.0" },
@@ -3340,6 +3341,7 @@ dependencies = [
     { name = "flax" },
     { name = "fsspec", extra = ["gcs"] },
     { name = "gym-aloha" },
+    { name = "harvesters" },
     { name = "imageio" },
     { name = "jax", extra = ["cuda12"] },
     { name = "jaxtyping" },
@@ -3353,6 +3355,7 @@ dependencies = [
     { name = "orbax-checkpoint" },
     { name = "pillow" },
     { name = "polars" },
+    { name = "policy-interface" },
     { name = "protobuf" },
     { name = "pytransform3d" },
     { name = "rich" },
@@ -3416,6 +3419,7 @@ requires-dist = [
     { name = "future", marker = "extra == 'libero'", specifier = ">=1.0.0" },
     { name = "gym", marker = "extra == 'libero'", specifier = "==0.25.2" },
     { name = "gym-aloha", specifier = ">=0.1.1" },
+    { name = "harvesters", specifier = ">=1.1.0" },
     { name = "harvesters", marker = "extra == 'recording'", specifier = "==1.1.0" },
     { name = "hydra-core", marker = "extra == 'libero'", specifier = "==1.2.0" },
     { name = "imageio", specifier = ">=2.36.1" },
@@ -3433,6 +3437,7 @@ requires-dist = [
     { name = "orbax-checkpoint", specifier = "==0.11.6" },
     { name = "pillow", specifier = ">=11.0.0" },
     { name = "polars", specifier = ">=1.30.0" },
+    { name = "policy-interface", editable = "third_party/policy_interface" },
     { name = "protobuf", specifier = ">=4.25.8" },
     { name = "pytransform3d", specifier = ">=3.17.0" },
     { name = "pytransform3d", marker = "extra == 'libero'" },
@@ -3716,6 +3721,32 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/dd/7c/d46d4381adeac537b8520b653dc30cb8b7edbf59883d71fbb989e9005de1/polars-1.30.0-cp39-abi3-win_amd64.whl", hash = "sha256:c26b633a9bd530c5fc09d317fca3bb3e16c772bd7df7549a9d8ec1934773cc5d", size = 36363630, upload-time = "2025-05-21T13:32:38.286Z" },
     { url = "https://files.pythonhosted.org/packages/fb/b5/5056d0c12aadb57390d0627492bef8b1abf3549474abb9ae0fd4e2bfa885/polars-1.30.0-cp39-abi3-win_arm64.whl", hash = "sha256:476f1bde65bc7b4d9f80af370645c2981b5798d67c151055e58534e89e96f2a8", size = 32643590, upload-time = "2025-05-21T13:32:42.107Z" },
 ]
+
+[[package]]
+name = "policy-interface"
+version = "0.1.0"
+source = { editable = "third_party/policy_interface" }
+dependencies = [
+    { name = "h5py" },
+    { name = "numpy" },
+    { name = "opencv-python" },
+    { name = "termcolor" },
+]
+
+[package.optional-dependencies]
+cameras = [
+    { name = "harvesters" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "h5py" },
+    { name = "harvesters", marker = "extra == 'cameras'" },
+    { name = "numpy" },
+    { name = "opencv-python" },
+    { name = "termcolor" },
+]
+provides-extras = ["cameras"]
 
 [[package]]
 name = "pre-commit"

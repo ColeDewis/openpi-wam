@@ -183,3 +183,5 @@ venv*.tar
 
 /Breakdancingbear
 hf_dataset.tar
+
+third_party/
