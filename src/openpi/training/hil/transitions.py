@@ -193,11 +193,13 @@ class TransitionRecorder:
         self._observations: list[dict] = []
         self._actions: list[np.ndarray] = []
         self._intervened: list[bool] = []
+        self._timings: list[dict | None] = []
 
-    def add_step(self, observation: dict, action: np.ndarray, *, intervened: bool = False) -> None:
+    def add_step(self, observation: dict, action: np.ndarray, *, intervened: bool = False, timing: dict | None = None) -> None:
         self._observations.append(observation)
         self._actions.append(np.asarray(action, np.float32))
         self._intervened.append(bool(intervened))
+        self._timings.append(timing)
 
     def stats(self) -> tuple[int, int]:
         """Return ``(intervened_steps, total_steps)`` for the pending episode."""
@@ -223,6 +225,9 @@ class TransitionRecorder:
                     intervened=self._intervened[i],
                 )
             )
+            if self._timings[i] is not None:
+                out[-1]["timing"] = self._timings[i]
+                out[-1]["next_timing"] = self._timings[i + 1]
         return out
 
     def flush(self, *, success: bool) -> list[Path]:

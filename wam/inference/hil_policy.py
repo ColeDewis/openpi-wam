@@ -16,7 +16,7 @@ from openpi.training.hil.encoders import make_encoder_agent
 from openpi.training.hil.transitions import TransitionRecorder
 from wam.inference.hil_encoder import discrete_gripper
 from wam.inference.hil_encoder import make_encoder
-from wam.inference.policy import PolicyTemplate
+from policy_interface import PolicyTemplate
 from wam.inference.wam_actions import JointActionNormalizer
 
 # RL actions are 7 normalized absolute joint positions + an optional gripper.
@@ -153,6 +153,7 @@ class HilPolicy(PolicyTemplate):
         self._pending_action_norm: np.ndarray | None = None
         self._pending_intervened = False
         self._pending_gripper_cmd: float | None = None
+        self._pending_timing: dict | None = None
         self._last_reload = time.time()
 
     def reload(self, agent=None):
@@ -172,6 +173,7 @@ class HilPolicy(PolicyTemplate):
         self._pending_action_norm = None
         self._pending_intervened = False
         self._pending_gripper_cmd = None
+        self._pending_timing = None
 
     def pre_infer(self, obs: dict) -> None:
         if self.demo_only:
@@ -244,9 +246,11 @@ class HilPolicy(PolicyTemplate):
                 self._pending_obs_enc,
                 action_norm,
                 intervened=self._pending_intervened or self._pending_gripper_cmd is not None,
+                timing=self._pending_timing,
             )
 
         self._pending_obs_enc = self._last_obs_enc
+        self._pending_timing = obs.get("timing")
         self._pending_action_norm = self._last_action_norm
         self._pending_intervened = self._intervened
         self._pending_gripper_cmd = None
@@ -264,6 +268,7 @@ class HilPolicy(PolicyTemplate):
                 self._pending_obs_enc,
                 np.zeros(self.action_dim, np.float32),
                 intervened=self._pending_intervened,
+                timing=self._pending_timing,
             )
             self._pending_obs_enc = None
 

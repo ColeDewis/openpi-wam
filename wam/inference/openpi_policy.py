@@ -9,7 +9,7 @@ from openpi.training import config as _config
 from openpi.training import checkpoints as _checkpoints
 from scipy.spatial.transform import Rotation as R
 
-from wam.inference.policy import PolicyTemplate
+from policy_interface import PolicyTemplate
 
 # TODO: only libero works for now
 

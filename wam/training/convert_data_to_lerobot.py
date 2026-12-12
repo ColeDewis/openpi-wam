@@ -113,7 +113,10 @@ def main(
         task_prompt = split['task_names'][0] if isinstance(split.get('task_names'), list) else split.get('task_name', "")
 
         with h5py.File(hdf5_file_path, 'r') as src_h5:
-            timestamps  = src_h5["low_dim/timestamp_ns"][:]
+            timestamp_key = "low_dim/robot_state_sampled_ns"
+            if timestamp_key not in src_h5:
+                timestamp_key = "low_dim/timestamp_ns"
+            timestamps = src_h5[timestamp_key][:]
             front_imgs  = src_h5["front_image"][:]
             wrist_imgs  = src_h5["wrist_image"][:]
             cart_pos    = src_h5["low_dim/follower_cart_pos"][:]

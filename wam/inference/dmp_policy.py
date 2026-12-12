@@ -11,11 +11,11 @@ import h5py
 import numpy as np
 from movement_primitives.dmp import DMP
 
-from wam.inference.policy import PolicyTemplate
+from policy_interface import PolicyTemplate
 
 
 class DMPPolicy(PolicyTemplate):
-    """Fit a DMP to a recorded trajectory and stream its open-loop rollout."""
+    """Fit a DMP to a recorded trajectory and send its open-loop rollout once per episode."""
 
     def __init__(
         self,
@@ -24,13 +24,13 @@ class DMPPolicy(PolicyTemplate):
         dt: float,
         dof: int = 7,
         use_gripper: bool = False,
-        horizon: int = 8,
+        horizon: int = 1000,
         n_weights_per_dim: int = 20,
-        inf_buffer: float = 0.1,
     ):
+        if dt <= 0 or horizon < 1:
+            raise ValueError("dt and horizon must be positive")
         self.dt = dt
         trajectory = self._load_trajectory(trajectory_path, dof, use_gripper, self.dt)
-
 
         execution_time = (len(trajectory) - 1) * self.dt
         self.dmp = DMP(
@@ -49,41 +49,42 @@ class DMPPolicy(PolicyTemplate):
         self.action_size = dof + int(use_gripper)
         self.needs_images = False
         self.image_size = None
-        self.inf_buffer_ns = int(inf_buffer * 1e9)
 
         self._rollout: np.ndarray | None = None
-        self._index = 0
-        self._sent = False
+        self.start()
 
     @staticmethod
     def _load_trajectory(path: str, dof: int, use_gripper: bool, dt: float) -> np.ndarray:
         with h5py.File(path, "r") as f:
-            joint_positions = np.asarray(f["low_dim/leader_jp"], np.float64)
-            if joint_positions.shape[1] != dof:
-                raise ValueError(
-                    f"trajectory has {joint_positions.shape[1]} joints, expected {dof}"
-                )
+            # New episodes contain full-rate states and aligned observations.
+            state = f["raw_low_dim"] if "raw_low_dim" in f else f["low_dim"]
+            trajectory = np.asarray(state["leader_jp"], np.float64)
+            if trajectory.shape[1] != dof:
+                raise ValueError(f"trajectory has {trajectory.shape[1]} joints, expected {dof}")
             if use_gripper:
-                gripper = np.asarray(f["low_dim/gripper_pos"], np.float64).reshape(-1, 1)
-                trajectory = np.concatenate([joint_positions, gripper], axis=1)
-            else:
-                trajectory = joint_positions
+                gripper = np.asarray(state["gripper_pos"], np.float64).reshape(-1, 1)
+                trajectory = np.concatenate([trajectory, gripper], axis=1)
+            timestamp_key = "robot_state_sampled_ns" if "robot_state_sampled_ns" in state else "timestamp_ns"
+            timestamps = np.asarray(state[timestamp_key], dtype=np.int64)
 
-        # Downsample from 500 Hz to the DMP execution frequency.
-        stride = int(round(500 * dt))
-        idx = np.arange(0, len(trajectory), stride)
-        trajectory = trajectory[idx]
-
-        return trajectory
+        # Resample either 500 Hz or 10 Hz recordings at the DMP execution rate.
+        timestamps, indices = np.unique(timestamps, return_index=True)
+        trajectory = trajectory[indices]
+        if len(timestamps) < 2 or timestamps[0] <= 0:
+            raise ValueError("DMP demonstration needs at least two valid state timestamps")
+        times = (timestamps - timestamps[0]) / 1e9
+        sample_times = np.linspace(0, times[-1], max(2, round(times[-1] / dt) + 1))
+        return np.column_stack([
+            np.interp(sample_times, times, trajectory[:, i])
+            for i in range(trajectory.shape[1])
+        ])
 
     def start(self) -> None:
         self._rollout = None
-        self._index = 0
-        self._sent = False
 
-    def pre_infer(self, obs: dict) -> None:
+    def infer(self, obs: dict) -> np.ndarray | None:
         if self._rollout is not None:
-            return
+            return None
 
         low_dim = obs["low_dim"]
         start_y = list(np.asarray(low_dim["leader_jp"], np.float64))
@@ -98,29 +99,8 @@ class DMPPolicy(PolicyTemplate):
             start_yd=np.asarray(start_yd),
             goal_y=self.goal,
         )
-        _, self._rollout = self.dmp.open_loop()
-        self._index = 0
-
-    def infer(self, obs: dict) -> np.ndarray | None:
-        if self._rollout is None or self._index >= len(self._rollout):
-            return None
-
-        time_to_chunk_end_ns = int(
-            obs["low_dim"].get("time_to_chunk_end_ns", 0)
-        )
-        if time_to_chunk_end_ns > self.inf_buffer_ns:
-            return None
-
-        end = min(self._index + self.horizon, len(self._rollout))
-        chunk = self._rollout[self._index:end].copy()
-        if len(chunk) < self.horizon:
-            pad = np.tile(chunk[-1], (self.horizon - len(chunk), 1))
-            chunk = np.vstack([chunk, pad])
-
-        self._sent = True
-        return chunk.astype(np.float32)
-
-    def post_infer(self, obs: dict) -> None:
-        if self._sent:
-            self._index += self.horizon
-            self._sent = False
+        _, rollout = self.dmp.open_loop()
+        if not 1 <= len(rollout) <= self.horizon:
+            raise ValueError(f"DMP rollout has {len(rollout)} points; horizon is {self.horizon}")
+        self._rollout = rollout.astype(np.float32)
+        return self._rollout
